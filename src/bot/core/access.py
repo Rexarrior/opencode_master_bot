@@ -5,13 +5,7 @@ from typing import Callable, Any
 
 from aiogram.types import Message
 
-from src.bot.core.state import StateManager
-
-BUSY_STATUSES = [
-    "in_project_user_control",
-    "in_project_external_control",
-    "controlling",
-]
+from src.bot.core.state import StateManager, BUSY_STATUSES
 
 
 def check_busy(state_manager: StateManager):
