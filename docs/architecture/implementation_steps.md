@@ -77,8 +77,9 @@ run:
 1. Use `pydantic-settings` with `EnvSettingsSource`
 2. Parse `ALLOWED_USERS` from comma-separated string to `list[int]`: `[int(x.strip()) for x in value.split(",") if x.strip()]`
 3. Parse `ALLOWED_CHATS` from comma-separated string to `set[str]` (contains stringified IDs)
-4. Validate: `BOT_TOKEN` and `BOT_ID` are required
-5. `BOT_NAME` defaults to `BOT_ID` if empty (via `@model_validator`)
+4. Auto-compute `BOT_TOKEN_HASH` as SHA256 of `BOT_TOKEN` if not provided
+5. Validate: `BOT_TOKEN` and `BOT_ID` are required
+6. `BOT_NAME` defaults to `BOT_ID` if empty (via `@model_validator`)
 
 **Tests:**
 - Valid env loads correctly
@@ -87,6 +88,8 @@ run:
 - `ALLOWED_USERS` parsed from "123, 456" to `[123, 456]`
 - `ALLOWED_USERS` parsed from "123,,456" to `[123, 456]` (empty skipped)
 - `BOT_NAME` defaults to `BOT_ID`
+- `BOT_TOKEN_HASH` auto-computed when absent
+- `BOT_TOKEN_HASH` preserved when provided
 
 ### Step 1.3: Bot Core
 
@@ -124,7 +127,7 @@ on_pre_process(update):
     elif chat_type in ("group", "supergroup"):
         if str(chat_id) == str(config.state_chat_id):
             pass  # allow all in state chat
-        elif str(chat_id) in config.allowed_chat_ids:
+        elif str(chat_id) in config.allowed_chats:
             pass  # allow all in allowed groups
         else:
             raise SkipUpdate()
@@ -319,6 +322,7 @@ class TypingKeeper:
 | idle | controlling | Yes |
 | idle | idle_blocked | Yes |
 | idle_blocked | idle | Yes |
+| idle_blocked | controlling | Yes (can act as Gateway even if sibling busy) |
 | connected | in_project_user_control | Yes |
 | connected | in_project_external_control | Yes |
 | connected | idle | Yes |
@@ -362,11 +366,14 @@ class TypingKeeper:
 
 ### Step 4.0: SESSION_TIMEOUT
 
-**Decision**: `SESSION_TIMEOUT` controls auto-disconnect after inactivity. If a bot is in `connected` or `controlling` state with no activity for N seconds, it auto-disconnects back to `idle`.
+**Decision**: `SESSION_TIMEOUT` controls auto-disconnect after inactivity. If a bot is in `connected`, `controlling`, or `in_project_external_control` state with no activity for N seconds, it auto-disconnects back to `idle`/`connected` respectively.
 
 **Logic:**
-- On each state transition, record `last_activity_at`
-- Background task checks every 30s: if `now - last_activity_at > SESSION_TIMEOUT` and status is `connected` or `controlling`, auto-disconnect
+- On each state transition and user interaction, update `last_activity_at`
+- Background task checks every 30s: if `now - last_activity_at > SESSION_TIMEOUT`:
+  - `connected` → `idle`
+  - `controlling` → `idle` (send break_connection)
+  - `in_project_external_control` → `connected` (Gateway crashed, free the Worker)
 - `/clear_state` resets the timer
 
 **Tests:**
@@ -402,7 +409,7 @@ class TypingKeeper:
 **Logic:**
 - `/connect` (no args) handler:
   1. Check not already connected or controlling
-  2. Transition to `connected`, set `controlled_by_user`
+  2. Transition to `connected` (do NOT set controlled_by_user)
   3. Notify user
 - `/connect <bot_id>` handler:
   1. Check not already controlling

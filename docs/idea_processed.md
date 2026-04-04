@@ -143,6 +143,7 @@ controlling → idle (SESSION_TIMEOUT)
 | `/list_bots` | Any | Show all bots in state chat (requires state chat) |
 | `/list_projects` | Any | Show all connected bot instances with project info (requires state chat) |
 | `/connect BOT` | Private, Group, State Chat | Connect to specified bot's project (requires state chat) |
+| `/connect` | Private, Group, State Chat | Connect to own project (requires PROJECT_PATH) |
 | `/force_disconnect` | Any | Break connection without waiting for response |
 | `/clear_state` | Any | Reset state completely and publish clean state (emergency — always available to whitelisted users) |
 
@@ -202,8 +203,10 @@ controlling → idle (SESSION_TIMEOUT)
 ## 10. Edge Cases & Considerations
 
 ### 10.1 Bot Restarts
-- On restart, bot replays state chat history to recover state
-- If state chat is unreachable, starts fresh (data loss acceptable?)
+- On restart, bot publishes its state and sends ping to discover other bots
+- Cannot replay chat history (Telegram Bot API limitation)
+- State is reconstructed via broadcast: other bots respond with bot_info
+- If state chat is unreachable, starts fresh (operates in standalone mode)
 
 ### 10.2 Network Partitions
 - If Gateway loses connection to State Chat, control channel breaks

@@ -107,14 +107,18 @@ opencode_bot/
 │       │   ├── commands.py          # /start, /do, /new, /repeat, /disconnect, /connect
 │       │   ├── discovery.py         # /list_bots, /list_projects
 │       │   ├── messages.py          # Text/voice message handlers
+│       │   ├── protocol.py          # Protocol message handler (runs before accumulator)
+│       │   ├── gateway.py           # Gateway mode: forwarding to Worker
+│       │   ├── worker.py            # Worker mode: handling control messages
 │       │   └── admin.py             # /clear_state, /force_disconnect
 │       │
 │       ├── services/
 │       │   ├── __init__.py
-│       │   ├── opencode.py          # OpenCode subprocess management
+│       │   ├── opencode.py          # OpenCode server + runner
 │       │   ├── state_chat.py        # State chat read/write, discovery
 │       │   ├── voice.py             # MiniMax transcription
-│       │   └── connection.py        # Bot-to-bot connection protocol
+│       │   ├── connection.py        # Bot-to-bot connection protocol
+│       │   └── streaming.py         # StreamBatcher, TypingKeeper
 │       │
 │       ├── protocols/
 │       │   ├── __init__.py
@@ -159,7 +163,6 @@ opencode_bot/
 ```python
 from pydantic import BaseModel, Field, model_validator
 from enum import Enum
-from collections import defaultdict
 import time
 
 class BotStatus(str, Enum):
@@ -187,6 +190,7 @@ class BotState(BaseModel):
     controlling: str | None = None           # bot_id we are controlling (if gateway)
     last_prompt: str | None = None           # last prompt for /repeat
     last_prompt_user: int | None = None      # user_id who sent the last prompt
+    last_activity_at: float = Field(default_factory=time.time)  # for SESSION_TIMEOUT
     updated_at: float = Field(default_factory=time.time)
 
     @model_validator(mode="after")
@@ -253,8 +257,9 @@ _PROTOCOL_PATTERN = r'<--(?P<tag>\w+)-->(?P<payload>.*?)</--\1-->'
 _PROTOCOL_RE = re.compile(_PROTOCOL_PATTERN, re.DOTALL)
 
 class ProtocolMessage:
-    type: str       # "ping", "bot_info", "claim_connection", etc.
-    payload: str | None  # extracted content or None
+    def __init__(self, type: str, payload: str | None = None):
+        self.type = type
+        self.payload = payload
 
 def parse_protocol_messages(text: str) -> list[ProtocolMessage]:
     """Extract all protocol messages from a text string.
@@ -307,7 +312,7 @@ Determine chat type:
     └── ignore
 
 PHASE 2 — Handler-level (busy check):
-├── Command is /clear_state
+├── Command is /clear_state or /force_disconnect
 │   └── Always allow (emergency bypass)
 │
 ├── Bot is busy (state.status in BUSY_STATUSES)
@@ -324,6 +329,8 @@ Note: `connected` state does NOT set `controlled_by_user`. Only `in_project_user
 ### 5.2 Message Accumulator
 
 ```python
+from collections import defaultdict
+
 class MessageAccumulator:
     """Per-user message buffer. User IDs are int (Telegram user_id)."""
 
@@ -396,27 +403,7 @@ class OpenCodeServer:
         self._port = await self._read_port_from_stderr(timeout=30.0)
         self._base_url = f"http://127.0.0.1:{self._port}"
         # Drain stderr in background to prevent pipe buffer fill
-        asyncio.create_task(self._drain_stderr())
-        return self._base_url
-
-    async def _read_port_from_stderr(self, timeout: float) -> int:
-        """Read stderr lines until we find the port number."""
-        import time
-        start = time.monotonic()
-        while time.monotonic() - start < timeout:
-            try:
-                line = await asyncio.wait_for(
-                    self._process.stderr.readline(), timeout=1.0
-                )
-                text = line.decode("utf-8", errors="replace")
-                match = _PORT_RE.search(text)
-                if match:
-                    return int(match.group(1))
-            except asyncio.TimeoutError:
-                continue
-            except Exception:
-                pass
-        raise TimeoutError("Could not detect opencode serve port from stderr")
+        self._drain_task = asyncio.create_task(self._drain_stderr())
 
     async def _drain_stderr(self):
         """Background task to drain stderr pipe and prevent buffer fill."""
@@ -432,6 +419,12 @@ class OpenCodeServer:
         if self._process:
             self._process.kill()
             await self._process.wait()
+        if self._drain_task and not self._drain_task.done():
+            self._drain_task.cancel()
+            try:
+                await self._drain_task
+            except asyncio.CancelledError:
+                pass
 
     @property
     def base_url(self) -> str:
@@ -461,7 +454,7 @@ class OpenCodeRunner:
         Streams output chunks via on_chunk callback.
         Returns final text response.
 
-        Uses: opencode run --attach <url> [--continue] [--format json] -- "<prompt>"
+        Uses: opencode run --attach <url> [--continue] --format json -- "<prompt>"
         """
         args = ["opencode", "run", "--attach", self.server.base_url]
         if continue_session:
@@ -478,10 +471,11 @@ class OpenCodeRunner:
         self._running = True
 
         full_text = []
-        start_time = asyncio.get_event_loop().time()
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
         try:
             async for line in self._process.stdout:
-                elapsed = asyncio.get_event_loop().time() - start_time
+                elapsed = loop.time() - start_time
                 remaining = timeout - elapsed
                 if remaining <= 0:
                     await self.kill()
@@ -552,10 +546,16 @@ class StateChatClient:
             await self.bot.send_message(self.chat_id, chunk)
 
     async def send_ping(self, wait_timeout: float = 10.0) -> list[dict]:
-        """Send ping, wait for bot_info responses."""
-        self._known_bots.clear()
+        """Send ping, wait for bot_info responses. Uses local dict to avoid
+        interference from concurrent rebroadcast registrations."""
+        discovered: dict[str, dict] = {}
         await self.bot.send_message(self.chat_id, PING)
+        # Collect bot_info messages into local dict during wait
+        original_known = dict(self._known_bots)  # snapshot
         await asyncio.sleep(wait_timeout)
+        # Merge: prefer newly discovered bots over stale ones
+        discovered.update(original_known)
+        self._known_bots = discovered
         return list(self._known_bots.values())
 
     def register_bot_info(self, info: dict):
@@ -723,13 +723,15 @@ Teardown is initiated by the Gateway. Gateway sends `/disconnect` control messag
 
 On startup:
 1. Bot publishes its state to state chat
-2. Bot sends `<--ping--/>`
+2. Bot sends `<--ping--></--ping-->`
 3. Other bots respond with `<--bot_info-->{json}</--bot_info-->`
 4. Bot builds its view of the system from responses
 
 **Limitation**: A restarting bot cannot discover bots that were offline during restart. Mitigation:
 - Periodic state rebroadcast: every 60s, each bot re-publishes its state to state chat
 - This ensures eventual consistency even after restarts
+
+**Note on STATE_CHAT_NAME**: If only `STATE_CHAT_NAME` is configured (without `STATE_CHAT_ID`), the bot can identify incoming state chat messages by username but cannot send messages (Telegram API requires numeric chat_id). A warning is logged on startup in this case.
 
 ### 6.3 Streaming Output Batching
 
@@ -777,17 +779,20 @@ class StreamBatcher:
         if self._task:
             try:
                 await asyncio.wait_for(self._task, timeout=5.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+            except asyncio.TimeoutError:
                 self._task.cancel()
+                await asyncio.gather(self._task, return_exceptions=True)
 ```
 
 `flush_and_stop` is called by the handler when OpenCode completes or on `/force_disconnect`. It is also called in the bot's shutdown lifecycle to prevent task leaks.
 
 ### 6.4 State Publish Throttling
 
-State is published on **status transitions only**, not on every field update. During an OpenCode run the status does not change, so no state spam. The `updated_at` field is updated in memory but not published unless status changes.
+State is published on **status transitions only**, not on every field update. During an OpenCode run the status does not change, so no state spam. The `updated_at` and `last_activity_at` fields are updated in memory but not published unless status changes.
 
 A periodic rebroadcast task runs every 60s to ensure eventual consistency after restarts.
+
+**SESSION_TIMEOUT**: A background task checks every 30s. If `now - state.last_activity_at > SESSION_TIMEOUT` and status is `connected`, `controlling`, or `in_project_external_control`, auto-disconnect to `idle`/`connected` respectively. `last_activity_at` is updated on every user interaction, command, and state transition. `/clear_state` resets the timer.
 
 ### 6.5 Voice Message Handler
 
@@ -839,6 +844,13 @@ WORKER STATE MACHINE:
                               back to CONNECTED
 
 
+    ┌──────────────┐   /connect <other>   ┌───────────────┐
+    │ IDLE_BLOCKED │ ───────────────────> │  CONTROLLING  │
+    └──────────────┘                      │  (Gateway)    │
+    (sibling busy, but can                └───────────────┘
+     still act as Gateway)
+
+
 WORKER receiving external control:
 
     ┌───────────┐   control /do    ┌───────────────────────────┐
@@ -846,6 +858,7 @@ WORKER receiving external control:
     └───────────┘                  └───────────────┬───────────┘
                                                    │
                                   done or /disconnect or /force_disconnect
+                                  or SESSION_TIMEOUT
                                                    ▼
                                              back to CONNECTED
 
@@ -854,17 +867,24 @@ GATEWAY STATE MACHINE:
 
     ┌──────┐   /connect <bot>   ┌───────────────┐
     │ IDLE │ ─────────────────> │  CONTROLLING  │
-    └──────┘                    └───────┬───────┘
-                                        │
-                          /disconnect or /force_disconnect
-                                        ▼
-                                      IDLE
+    └──┬───┘                    └───────┬───────┘
+       │                                │
+       │ /connect <other>               │ /disconnect or /force_disconnect
+       │ (from idle_blocked)            │ or SESSION_TIMEOUT
+       ▼                                ▼
+ ┌───────────────┐                  IDLE
+ │  CONTROLLING  │
+ │  (Gateway)    │
+ └───────────────┘
 
 
 COMMON TRANSITIONS:
     any → idle (/clear_state)
     idle → idle_blocked (sibling busy detected)
     idle_blocked → idle (sibling became idle)
+    connected → idle (SESSION_TIMEOUT)
+    controlling → idle (SESSION_TIMEOUT)
+    in_project_external_control → connected (SESSION_TIMEOUT — Gateway crashed)
 ```
 
 ### State + controlled_by invariant
@@ -878,7 +898,7 @@ COMMON TRANSITIONS:
 | in_project_external_control | Worker | None | bot_id (gateway) | None |
 | controlling | Gateway | None | None | bot_id (worker) |
 
-Note: `connected` means the bot is ready to receive tasks but no one has claimed it yet. Any whitelisted user can send `/do`. The first `/do` sets `controlled_by_user` and transitions to `in_project_user_control`.
+Note: `connected` means the bot is ready to receive tasks but no one has claimed it yet. Any whitelisted user can send `/do`. The first `/do` sets `controlled_by_user` and transitions to `in_project_user_control`. A bot in `idle_blocked` can still act as Gateway (`/connect <other_bot>` → `controlling`).
 
 ### Streaming Prefix for Gateway Mode
 
