@@ -1,0 +1,72 @@
+"""Message handlers — text and voice messages."""
+
+from aiogram import Router
+from aiogram.types import Message
+from aiogram.filters import Command
+
+from src.bot.core.accumulator import MessageAccumulator
+from src.bot.core.state import StateManager, BotStatus
+from src.bot.protocols.parser import parse_protocol_messages, is_protocol_message
+
+router = Router(name="messages")
+
+
+@router.message(lambda m: m.text and not m.text.startswith("/"))
+async def handle_text_message(message: Message, accumulator: MessageAccumulator, state_manager: StateManager) -> None:
+    """Handle regular text messages — accumulate them."""
+    text = message.text or ""
+    # Check for protocol messages
+    if is_protocol_message(text):
+        msgs = parse_protocol_messages(text)
+        # If purely protocol, don't accumulate
+        stripped = text
+        for m in msgs:
+            stripped = stripped.replace(f"<--{m.type}-->{m.payload or ''}</--{m.type}-->", "")
+        if stripped.strip():
+            accumulator.add(message.from_user.id, stripped.strip())
+        return
+    accumulator.add(message.from_user.id, text)
+
+
+@router.message(Command("do"))
+async def cmd_do(message: Message, accumulator: MessageAccumulator, state_manager: StateManager) -> None:
+    """Execute accumulated prompt."""
+    user_id = message.from_user.id if message.from_user else 0
+    if accumulator.is_empty(user_id):
+        await message.answer("No accumulated prompt. Send a message first, then /do.")
+        return
+    
+    prompt = accumulator.get_and_clear(user_id)
+    state = state_manager.get_state()
+    
+    if state.status == BotStatus.CONNECTED:
+        # Direct execution — will be wired to OpenCode in Phase 2
+        await state_manager.set_controlled_by_user(user_id)
+        await state_manager.transition(BotStatus.IN_PROJECT_USER_CONTROL)
+        await message.answer(f"Running OpenCode...\n\nPrompt: {prompt[:200]}")
+        # In full implementation: runner.run(prompt, on_chunk, continue_session=...)
+    elif state.status == BotStatus.CONTROLLING:
+        # Forward to worker via control channel
+        await message.answer(f"Forwarding to worker...\n\nPrompt: {prompt[:200]}")
+        # In full implementation: state_chat.send_control(prompt)
+    else:
+        await message.answer("Connect to a project first with /connect.")
+
+
+@router.message(Command("new"))
+async def cmd_new(message: Message, accumulator: MessageAccumulator) -> None:
+    """Clear buffer and start fresh session."""
+    accumulator.clear_all(message.from_user.id)
+    await message.answer("Buffer cleared. Fresh session will be started on next /do.")
+
+
+@router.message(Command("repeat"))
+async def cmd_repeat(message: Message, accumulator: MessageAccumulator) -> None:
+    """Retry the last prompt."""
+    user_id = message.from_user.id
+    last_prompt = accumulator.get_last_prompt(user_id)
+    if not last_prompt:
+        await message.answer("No previous prompt to repeat.")
+        return
+    accumulator.add(user_id, last_prompt)
+    await message.answer(f"Repeating last prompt:\n\n{last_prompt[:200]}")
