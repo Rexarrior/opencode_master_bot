@@ -70,3 +70,13 @@ async def cmd_repeat(message: Message, accumulator: MessageAccumulator) -> None:
         return
     accumulator.add(user_id, last_prompt)
     await message.answer(f"Repeating last prompt:\n\n{last_prompt[:200]}")
+
+
+@router.message(lambda m: m.voice is not None)
+async def handle_voice(message, bot, state_manager, accumulator) -> None:
+    """Handle voice messages — transcribe and accumulate."""
+    from src.bot.services.voice import VoiceTranscriber, handle_voice_message
+
+    config = state_manager._config
+    transcriber = VoiceTranscriber(config.minimax_api_key)
+    await handle_voice_message(message, bot, transcriber, accumulator)
