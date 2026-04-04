@@ -1,0 +1,253 @@
+# Processed Idea: Decentralized Project Management Bot
+
+## 1. Problem Statement
+
+Developers and teams need a way to remotely manage coding tasks via Telegram, leveraging OpenCode's AI-powered coding capabilities. The system should support multiple bots working together in a decentralized manner, allowing one bot to delegate work to another that has access to a specific project.
+
+## 2. Core Value Proposition
+
+- **Remote project management**: Give coding tasks to AI via Telegram from anywhere
+- **Voice support**: Speak your task instead of typing
+- **Decentralized architecture**: Multiple bots can collaborate; one bot can control another
+- **State persistence**: Bot state survives restarts via Telegram group chat as a state store
+- **Session continuity**: Continue OpenCode sessions across interactions
+
+## 3. Actors & Roles
+
+| Actor | Description |
+|-------|-------------|
+| **User** | Human interacting with a bot via Telegram private chat or group chat |
+| **Worker Bot** | Bot that has access to a project folder and can run OpenCode |
+| **Gateway Bot** | Bot that the user directly talks to; can forward commands to a Worker Bot |
+| **State Chat** | Telegram group chat that serves as the shared state store for all bots |
+
+> Note: A single bot instance can act as both Gateway and Worker simultaneously.
+
+### 3.1 Access Model
+
+| Context | Access Rule |
+|---------|-------------|
+| Private chat | Bot responds only to whitelisted users |
+| Group chat (bot added) | Bot responds to ALL members of that group, regardless of whitelist |
+| State chat | Users can send commands directly; bot responds to all members |
+| Cross-context | Group chat access is scoped to that group only — users from other contexts still need whitelist entry |
+
+## 4. Key User Flows
+
+### 4.1 Direct Project Control
+```
+User → Bot (Worker): /start
+Bot: Shows commands
+User → Bot: "fix the login bug" (text)
+User → Bot: "check /var/log/app.log first" (text)
+User → Bot: /do
+Bot: Runs OpenCode, streams output
+Bot: Returns final result
+User → Bot: /disconnect (if in persistent mode)
+```
+
+### 4.2 Remote Control via Gateway
+```
+User → Bot B (Gateway): /list_bots
+Bot B: Lists available bots (including Bot A - Worker)
+User → Bot B: /connect A
+Bot B ↔ Bot A: Handshake via State Chat
+User → Bot B: "check the logs"
+Bot B → Bot A: Forwards task via State Chat
+Bot A: Runs OpenCode, streams results back through Bot B
+Bot B → User: Shows streaming output + final result
+User → Bot B: /disconnect
+Bot B ↔ Bot A: Connection teardown
+```
+
+### 4.3 Voice Input
+```
+User → Bot: (voice message) "there's a timeout on form save, investigate"
+Bot: Transcribes via MiniMax Speech Recognition
+User → Bot: /do
+Bot: Runs transcribed text through OpenCode
+```
+
+### 4.4 State Chat as Direct Control Channel
+```
+User → State Chat: /list_bots
+All Bots: Respond with pong
+User → State Chat: @BotA /do check logs
+Bot A: Executes and streams results in state chat
+```
+
+### 4.5 Group Chat Access
+```
+Admin adds Bot to Group Chat X
+User1 (not whitelisted) → Group Chat X: /start
+Bot: Responds normally
+User1 → Group Chat X: "fix the bug"
+User1 → Group Chat X: /do
+Bot: Executes task
+
+User2 (same user) → Private Chat with Bot: /start
+Bot: Ignores (user not in whitelist)
+```
+
+## 5. State Machine
+
+### Bot States
+
+| State | Description |
+|-------|-------------|
+| `idle` | Bot is free, no active connections |
+| `idle_blocked` | Bot is idle but a sibling instance (same TG bot, different ID) is busy |
+| `connected` | Bot is connected to its project (ready to receive tasks) |
+| `in_project_user_control` | Bot is actively working on a task from direct user |
+| `in_project_external_control` | Bot is actively working on a task from another bot |
+| `controlling` | Bot is acting as a Gateway, connected to another Worker bot |
+
+### State Transitions
+
+```
+idle → connected (user sends /connect to own project)
+idle → controlling (user sends /connect <other_bot>)
+idle → idle_blocked (sibling instance becomes busy)
+idle_blocked → idle (sibling instance becomes idle)
+connected → in_project_user_control (user sends /do)
+in_project_user_control → connected (OpenCode finishes or /disconnect)
+controlling → in_project_external_control (remote bot sends /do via control channel)
+in_project_external_control → controlling (remote task finishes or /force_disconnect)
+any → idle (/clear_state)
+```
+
+## 6. Message Accumulation Model
+
+- Bot accumulates all incoming messages (text, transcribed voice) into a **pending prompt buffer**
+- Buffer is cleared after `/do` execution
+- Last prompt is saved before execution (for `/repeat`)
+- `/new` clears the buffer AND starts a fresh OpenCode session
+- `/repeat` re-sends the last prompt to OpenCode
+- Buffer is per-user (if multiple users interact simultaneously)
+
+## 7. Commands Reference
+
+| Command | Context | Description |
+|---------|---------|-------------|
+| `/start` | Any | Show available commands |
+| `/do` | Private, Group, State Chat | Execute accumulated prompt in OpenCode |
+| `/new` | Private, Group, State Chat | Clear buffer and start fresh OpenCode session |
+| `/repeat` | Private, Group, State Chat | Retry the last prompt sent to OpenCode |
+| `/disconnect` | Private, Group, State Chat | Exit project connection mode |
+| `/list_bots` | Any | Show all bots in state chat (requires state chat) |
+| `/list_projects` | Any | Show all connected bot instances with project info (requires state chat) |
+| `/connect BOT` | Private, Group, State Chat | Connect to specified bot's project (requires state chat) |
+| `/force_disconnect` | Any | Break connection without waiting for response |
+| `/clear_state` | Any | Reset state completely and publish clean state (emergency — always available to whitelisted users) |
+
+## 8. Streaming & UX Considerations
+
+- While OpenCode runs, bot shows "typing" indicator
+- Output chunks are batched and sent every ~5 seconds to avoid spam
+- On completion, any remaining unsent output is delivered
+- No duplicate messages (track what has been sent)
+- Streaming prefix: `<подключен к BOT_NAME>` for Gateway mode
+
+## 9. Decentralized State Protocol
+
+### State Chat as Event Log
+- Telegram group chat serves as an append-only event log
+- Each bot reads chat history on startup to reconstruct state
+- Bots identify their own messages by their unique ID
+- State messages use delimiters: `<--state--> ... </--state-->`
+
+### Bot Discovery
+- `/list_bots` triggers a ping; bots respond with pong
+- `/list_projects` triggers a project info request; each connected bot instance responds with its project details (ID, name, description, path, current state)
+- Responses build the available bots/projects list
+- Timeout-based: bots that don't respond within N seconds are considered offline
+
+### Connection Handshake
+1. Gateway sends `<--claim_connection-->WORKER_ID</--claim_connection>`
+2. Worker responds `<--accept_connection-->GATEWAY_ID</--accept_connection-->`
+3. Control channel established
+4. All subsequent user messages forwarded as `<--control-->...<--control-->`
+5. Worker responses as `<--control_response-->...<--control_response-->`
+
+### Conflict Resolution
+- If same TG bot runs with different IDs from different locations, only one can be "in project" at a time
+- Sibling instances detect busy state and transition to `idle_blocked`
+- This prevents race conditions on the same project folder
+
+## 9. Configuration (.env)
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `BOT_TOKEN` | Yes | Telegram Bot API token |
+| `BOT_ID` | Yes | Unique identifier for this bot instance |
+| `BOT_NAME` | No | Human-readable name (defaults to BOT_ID) |
+| `PROJECT_DESCRIPTION` | No | Short description of the project |
+| `PROJECT_PATH` | No | Path to project folder for OpenCode |
+| `STATE_CHAT_ID` | No | Telegram chat ID for state sync (priority) |
+| `STATE_CHAT_NAME` | No | Telegram chat username/title for state sync |
+| `OPENCODE_PATH` | No | Path to OpenCode binary (defaults to `opencode`) |
+| `MINIMAX_API_KEY` | No | API key for MiniMax speech recognition |
+| `SESSION_TIMEOUT` | No | Seconds before idle session expires |
+| `ALLOWED_USERS` | No | Comma-separated list of Telegram user IDs allowed in private chats |
+| `ALLOWED_CHATS` | No | Comma-separated list of chat IDs/names where bot is allowed to operate |
+
+## 10. Edge Cases & Considerations
+
+### 10.1 Bot Restarts
+- On restart, bot replays state chat history to recover state
+- If state chat is unreachable, starts fresh (data loss acceptable?)
+
+### 10.2 Network Partitions
+- If Gateway loses connection to State Chat, control channel breaks
+- `/force_disconnect` exists for cleanup when graceful teardown fails
+
+### 10.3 Concurrent Users
+- Each user has their own message buffer
+- Only one user can control a bot at a time — busy bot rejects all other users
+- State tracks who currently controls the bot (`controlled_by` field)
+- Exception: `/clear_state` is an emergency command available to ALL whitelisted users at any time, regardless of who controls the bot
+
+### 10.4 Long-Running OpenCode Tasks
+- OpenCode may run for minutes; bot must maintain connection
+- Telegram has message edit limits; streaming via separate messages
+
+### 10.5 Voice Message Limits
+- Telegram voice messages have duration limits
+- MiniMax API has rate limits and costs
+
+### 10.6 State Chat Message Limits
+- Telegram has message history limits; very old state messages may be unavailable
+- Consider periodic state compaction (snapshot + prune)
+
+### 10.7 Security & Access Control
+- Private chats: whitelist-based access control
+- Group chats: open access to all members (scoped to that group only)
+- State chat: users can send commands directly to any bot
+- Whitelist supports both user IDs and chat IDs/names
+- Bot-to-bot control: any bot in state chat can attempt to connect to another (should there be bot-level ACL?)
+
+## 11. Resolved Decisions
+
+1. **Access Control**: Whitelist is per-bot in `.env`. Permission leak is accepted by design — user whitelisted on Bot A can control Bot B through Bot A via state chat.
+2. **Busy Bot**: Rejects requests from non-controlling users.
+3. **State Chat Message Limits**: Telegram does not impose hard history limits for group chats — messages persist as long as the chat exists. No compaction needed.
+4. **Concurrent Users**: Only the user who "claimed" the bot can interact with it while busy. Others are rejected.
+5. **OpenCode Crash**: Bot reports the error in chat and waits for next prompt. Non-interactive CLI means individual failures don't corrupt state. Added `/repeat` command to retry last prompt.
+6. **OpenCode Session Persistence**: Uses standard OpenCode session mechanism (`.opencode/sessions`). We consume, don't modify.
+7. **Billing**: MiniMax API costs are covered by the token configured in each bot's `.env`. TokenPlan is used.
+8. **State Chat Creation**: Created manually by user. Bot can operate without it but will error on any command requiring state chat.
+
+## 12. Non-Functional Requirements
+
+- **Reliability**: Bot should recover state after restart
+- **Responsiveness**: Streaming output within 5s of generation
+- **Scalability**: Support 10+ bots in one state chat
+- **Observability**: Clear logging of state transitions and control flow
+
+## 13. Out of Scope (for now)
+
+- Web interface
+- Database persistence (state chat is the source of truth)
+- Multi-project support per bot instance
+- Task scheduling / cron
+- File uploads/downloads via Telegram
