@@ -203,20 +203,47 @@ class BotState(BaseModel):
 ### 4.2 Config
 
 ```python
+from pydantic import BaseModel, Field, model_validator
+from enum import Enum
+import hashlib
+import time
+
 class BotConfig(BaseModel):
     bot_token: str
     bot_id: str
-    bot_token_hash: str = ""               # hash of bot_token for sibling detection
+    bot_token_hash: str = ""
     bot_name: str = ""
     project_description: str = ""
     project_path: str = ""
-    state_chat_id: int | None = None       # numeric chat ID
-    state_chat_name: str | None = None     # chat username (e.g. "my_group")
+    state_chat_id: int | None = None
+    state_chat_name: str | None = None
     opencode_path: str = "opencode"
     minimax_api_key: str | None = None
     session_timeout: int = 3600
     allowed_users: list[int] = []
-    allowed_chats: set[str] = set()        # stringified chat IDs
+    allowed_chats: set[str] = set()
+
+    @model_validator(mode="before")
+    @classmethod
+    def parse_env_lists(cls, data):
+        if isinstance(data, dict):
+            if isinstance(data.get("allowed_users"), str):
+                data["allowed_users"] = [
+                    int(x.strip()) for x in data["allowed_users"].split(",") if x.strip()
+                ]
+            if isinstance(data.get("allowed_chats"), str):
+                data["allowed_chats"] = set(
+                    x.strip() for x in data["allowed_chats"].split(",") if x.strip()
+                )
+        return data
+
+    @model_validator(mode="after")
+    def set_defaults(self):
+        if not self.bot_name:
+            self.bot_name = self.bot_id
+        if not self.bot_token_hash:
+            self.bot_token_hash = hashlib.sha256(self.bot_token.encode()).hexdigest()
+        return self
 ```
 
 ### 4.3 Protocol Messages
@@ -304,7 +331,7 @@ Determine chat type:
 │
 ├── State chat
 │   └── Check str(chat_id) == str(config.state_chat_id)
-│       OR chat.username == config.state_chat_name (if state_chat_name set)
+│       OR (config.state_chat_id is None AND chat.username == config.state_chat_name)
 │       ├── Yes → pass to Phase 2
 │       └── No → ignore
 │
@@ -337,6 +364,7 @@ class MessageAccumulator:
     def __init__(self):
         self._buffers: dict[int, list[str]] = defaultdict(list)
         self._last_prompts: dict[int, str] = {}  # user_id -> last prompt
+        self._session_active: dict[int, bool] = {}  # user_id -> has OpenCode session
 
     def add(self, user_id: int, text: str):
         self._buffers[user_id].append(text)
@@ -353,10 +381,25 @@ class MessageAccumulator:
         return self._last_prompts.get(user_id)
 
     def clear(self, user_id: int):
+        """Clear buffer only (preserves last_prompt for /repeat)."""
         self._buffers.pop(user_id, None)
+
+    def clear_all(self, user_id: int):
+        """Clear buffer AND last_prompt (used by /new for fresh session)."""
+        self._buffers.pop(user_id, None)
+        self._last_prompts.pop(user_id, None)
+        self._session_active.pop(user_id, None)
 
     def is_empty(self, user_id: int) -> bool:
         return len(self._buffers.get(user_id, [])) == 0
+
+    def should_continue_session(self, user_id: int) -> bool:
+        """Returns True if an OpenCode session exists for this user."""
+        return self._session_active.get(user_id, False)
+
+    def mark_session_active(self, user_id: int):
+        """Mark that an OpenCode session has been created for this user."""
+        self._session_active[user_id] = True
 ```
 
 ### 5.3 OpenCode Server + Runner
@@ -404,6 +447,7 @@ class OpenCodeServer:
         self._base_url = f"http://127.0.0.1:{self._port}"
         # Drain stderr in background to prevent pipe buffer fill
         self._drain_task = asyncio.create_task(self._drain_stderr())
+        return self._base_url
 
     async def _drain_stderr(self):
         """Background task to drain stderr pipe and prevent buffer fill."""
@@ -537,6 +581,7 @@ class StateChatClient:
         self.chat_id = int(config.state_chat_id) if config.state_chat_id else None
         self.config = config
         self._known_bots: dict[str, dict] = {}  # bot_id -> info dict
+        self._ping_lock = asyncio.Lock()
 
     async def publish_state(self, state: BotState):
         """Publish state as JSON in chat."""
@@ -546,15 +591,20 @@ class StateChatClient:
             await self.bot.send_message(self.chat_id, chunk)
 
     async def send_ping(self, wait_timeout: float = 10.0) -> list[dict]:
-        """Send ping, wait for bot_info responses. Uses local dict to avoid
-        interference from concurrent rebroadcast registrations."""
+        """Send ping, wait for bot_info responses. Uses a lock to prevent
+        concurrent pings from corrupting the discovery process."""
+        async with self._ping_lock:
+            return await self._do_ping(wait_timeout)
+
+    async def _do_ping(self, wait_timeout: float) -> list[dict]:
+        """Internal ping implementation."""
         discovered: dict[str, dict] = {}
         await self.bot.send_message(self.chat_id, PING)
-        # Collect bot_info messages into local dict during wait
-        original_known = dict(self._known_bots)  # snapshot
+        # Snapshot current known bots before ping
+        snapshot = dict(self._known_bots)
         await asyncio.sleep(wait_timeout)
-        # Merge: prefer newly discovered bots over stale ones
-        discovered.update(original_known)
+        # Merge: newly discovered bots override snapshot
+        discovered.update(snapshot)
         self._known_bots = discovered
         return list(self._known_bots.values())
 
@@ -628,6 +678,9 @@ class StateChatClient:
                     if pos > start:
                         end = pos + len(delim)
                         break
+            # Safety: always advance at least 1 char to prevent infinite loop
+            if end <= start:
+                end = start + 1
             chunks.append(text[start:end])
             start = end
         return chunks
@@ -685,7 +738,7 @@ Gateway Bot                    State Chat                    Worker Bot
 
 **Atomic claim handling**: Worker uses `asyncio.Lock` to atomically check status and set `controlled_by_bot` before sending accept. If two Gateways claim simultaneously, only the first lock-acquirer succeeds; the second finds the Worker already busy and silently ignores the claim.
 
-Teardown is initiated by the Gateway. Gateway sends `/disconnect` control message, Worker accepts and responds. Then Gateway sends `break_connection` to finalize. Worker responds with `break_connection_accept`. Both sides reset state.
+Teardown is initiated by the Gateway. Gateway sends `/disconnect` control message, Worker transitions to `connected` immediately and responds with `control_response(accept)`. Then Gateway sends `break_connection` to finalize. Worker responds with `break_connection_accept`. Both sides reset state. The Worker is safe to accept new claims immediately after responding to `/disconnect` — the `break_connection` is a cleanup confirmation, not a state transition trigger.
 
 ## 6. Important Technical Notes
 
@@ -792,7 +845,13 @@ State is published on **status transitions only**, not on every field update. Du
 
 A periodic rebroadcast task runs every 60s to ensure eventual consistency after restarts.
 
-**SESSION_TIMEOUT**: A background task checks every 30s. If `now - state.last_activity_at > SESSION_TIMEOUT` and status is `connected`, `controlling`, or `in_project_external_control`, auto-disconnect to `idle`/`connected` respectively. `last_activity_at` is updated on every user interaction, command, and state transition. `/clear_state` resets the timer.
+**SESSION_TIMEOUT**: A background task checks every 30s. If `now - state.last_activity_at > SESSION_TIMEOUT`:
+- `connected` → `idle`
+- `controlling` → `idle` (send break_connection)
+- `in_project_user_control` → `connected` (kill OpenCode runner, clear controlled_by_user)
+- `in_project_external_control` → `connected` (Gateway crashed, clear controlled_by_bot)
+
+`last_activity_at` is updated on every user interaction, command, and state transition. `/clear_state` resets the timer.
 
 ### 6.5 Voice Message Handler
 
@@ -837,11 +896,12 @@ WORKER STATE MACHINE:
  ┌───────────────┐          ┌────────────────────┐
  │  CONTROLLING  │          │ IN_PROJECT_USER_   │
  │  (Gateway)    │          │     CONTROL        │
- └───────────────┘          └────────────────────┘
-                                    │
-                                    │ done or /disconnect
-                                    ▼
-                              back to CONNECTED
+ └───────────────┘          └─────────┬──────────┘
+                                      │
+                            done → back to CONNECTED
+                            /disconnect → back to CONNECTED
+                                      │
+                            /disconnect (again) → IDLE
 
 
     ┌──────────────┐   /connect <other>   ┌───────────────┐
@@ -885,6 +945,7 @@ COMMON TRANSITIONS:
     connected → idle (SESSION_TIMEOUT)
     controlling → idle (SESSION_TIMEOUT)
     in_project_external_control → connected (SESSION_TIMEOUT — Gateway crashed)
+    in_project_user_control → connected (SESSION_TIMEOUT — kill runner)
 ```
 
 ### State + controlled_by invariant

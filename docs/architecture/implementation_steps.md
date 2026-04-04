@@ -204,11 +204,15 @@ async def check_busy(handler, state_manager, user_id, command):
 **Logic:**
 - Dict of `int (user_id) -> list[str]` for buffers
 - Dict of `int (user_id) -> str` for last prompts
+- Dict of `int (user_id) -> bool` for session_active tracking
 - `add(user_id, text)` — append to buffer
 - `get_and_clear(user_id)` — join, save to last_prompts, clear buffer
 - `get_last_prompt(user_id)` — return last prompt
 - `clear(user_id)` — clear buffer only
+- `clear_all(user_id)` — clear buffer, last_prompt, and session_active (used by /new)
 - `is_empty(user_id)` — check if buffer empty
+- `should_continue_session(user_id)` — check if session_active
+- `mark_session_active(user_id)` — set session_active after first /do
 
 **Tests:**
 - Add single message, get returns it
@@ -217,8 +221,10 @@ async def check_busy(handler, state_manager, user_id, command):
 - Last prompt saved after get_and_clear
 - Repeat returns last prompt
 - Clear removes buffer but not last_prompt
+- clear_all removes buffer, last_prompt, and session_active
 - is_empty returns correct value
 - Two users accumulate independently
+- session_active tracked per user
 
 ### Step 2.3: Streaming
 
@@ -307,11 +313,12 @@ class TypingKeeper:
 **Logic:**
 - `BotState` model with validation (bot_name defaults to bot_id, updated_at defaults to time.time)
 - `StateManager` class with `asyncio.Lock` for thread-safe transitions:
-  - `transition(new_status)` — acquire lock, validate transition, update status, publish (only on status change)
+  - `transition(new_status)` — acquire lock, validate transition, update status, update `last_activity_at`, publish (only on status change)
   - `set_controlled_by_user(user_id)` — update controller
   - `set_controlled_by_bot(bot_id)` — update external controller
   - `publish()` — send to state chat (only on status transitions)
-  - `try_claim(from_bot_id)` — atomic: if idle/connected, set controlled_by_bot and return True; else return False
+  - `try_claim(from_bot_id)` — atomic: if status == connected, set controlled_by_bot and return True; else return False
+  - `touch()` — update `last_activity_at` (called on every user interaction)
 - Periodic rebroadcast task: every 60s, republish full state
 - SESSION_TIMEOUT task: every 30s, check inactivity and auto-disconnect from connected/controlling
 - Transition validation table:
@@ -327,6 +334,7 @@ class TypingKeeper:
 | connected | in_project_external_control | Yes |
 | connected | idle | Yes |
 | in_project_user_control | connected | Yes |
+| in_project_user_control | connected | Yes (SESSION_TIMEOUT — kill runner) |
 | in_project_external_control | connected | Yes |
 | controlling | idle | Yes |
 | any | idle | Yes (/clear_state) |
@@ -352,10 +360,19 @@ class TypingKeeper:
 - Runs BEFORE message accumulator in the handler chain
 - On every incoming message in state chat, run `parse_protocol_messages()`
 - If protocol messages found:
-  - Route each to its handler (ping → send_bot_info, bot_info → register, claim → handle_claim, etc.)
+  - Route each to its handler:
+    - `ping` → send_bot_info
+    - `bot_info` → register_bot_info, check for sibling (same bot_token_hash, different bot_id) → update idle_blocked if needed
+    - `state` → parse JSON, update local bot registry, check for sibling busy → update idle_blocked
+    - `claim_connection` → try_claim (atomic), if success send accept_connection
+    - `accept_connection` → mark connection established, transition to controlling
+    - `break_connection` → send break_connection_accept, reset state
+    - `break_connection_accept` → reset state
+    - `control` → forward to worker handler (validate controlled_by_bot matches sender)
+    - `control_response` → forward to gateway handler (stream to user)
   - If message also contains non-protocol text, pass remaining text to accumulator
   - If message is purely protocol, do NOT accumulate
-- Priority order: break > claim/accept > control > control_response > bot_info > ping > state
+- Priority order: break > break_accept > claim > accept > control > control_response > bot_info > state > ping
 
 **Tests:**
 - Pure protocol message → handled, not accumulated
@@ -363,6 +380,8 @@ class TypingKeeper:
 - Multiple protocol messages in one Telegram message → all parsed and handled
 - Malformed delimiter → ignored, text accumulated normally
 - Protocol message with JSON containing delimiter chars → handled correctly
+- Incoming state message from sibling → idle_blocked updated
+- Incoming state message from non-sibling → registry updated only
 
 ### Step 4.0: SESSION_TIMEOUT
 

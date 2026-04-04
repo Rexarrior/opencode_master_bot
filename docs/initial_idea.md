@@ -29,10 +29,10 @@ A decentralized bot for project management using OpenCode. The bot operates in t
 - Multiple TG bots can run on the same state chat (different IDs)
 - One bot can control others through the state chat
 - Control protocol uses special message formats:
-  - `<--ping--/>` / `<--pong--/>`
-  - `<--claim_connection-->BOT_ID</--claim_connection>` / `<--accept_connection-->BOT_ID</--accept_connection-->`
+  - `<--ping--></--ping-->` / `<--bot_info-->{json}</--bot_info-->`
+  - `<--claim_connection-->{"target":"A","from":"G"}</--claim_connection>` / `<--accept_connection-->{"from":"A"}</--accept_connection-->`
   - `<--control-->text</--control-->` / `<--control_response-->response</--control_response-->`
-  - `<--break_connection-->accept</--break_connection-->`
+  - `<--break_connection-->{"from":"G"}</--break_connection>` / `<--break_connection_accept-->{"from":"A"}</--break_connection_accept>`
 
 ### Bot States
 - ID, name, project description (from .env)

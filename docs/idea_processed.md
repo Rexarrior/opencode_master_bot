@@ -73,7 +73,7 @@ Bot: Runs transcribed text through OpenCode
 ### 4.4 State Chat as Direct Control Channel
 ```
 User → State Chat: /list_bots
-All Bots: Respond with pong
+All Bots: Respond with bot_info
 User → State Chat: @BotA /do check logs
 Bot A: Executes and streams results in state chat
 ```
@@ -127,7 +127,7 @@ controlling → idle (SESSION_TIMEOUT)
 - Bot accumulates all incoming messages (text, transcribed voice) into a **pending prompt buffer**
 - Buffer is cleared after `/do` execution
 - Last prompt is saved before execution (for `/repeat`)
-- `/new` clears the buffer AND starts a fresh OpenCode session
+- `/new` clears the buffer AND the last prompt, and starts a fresh OpenCode session (no --continue)
 - `/repeat` re-sends the last prompt to OpenCode
 - Buffer is per-user (if multiple users interact simultaneously)
 
