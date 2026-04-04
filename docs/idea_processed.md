@@ -28,9 +28,11 @@ Developers and teams need a way to remotely manage coding tasks via Telegram, le
 | Context | Access Rule |
 |---------|-------------|
 | Private chat | Bot responds only to whitelisted users |
-| Group chat (bot added) | Bot responds to ALL members of that group, regardless of whitelist |
+| Group chat (bot added, chat in ALLOWED_CHATS) | Bot responds to ALL members of that group, regardless of whitelist |
 | State chat | Users can send commands directly; bot responds to all members |
 | Cross-context | Group chat access is scoped to that group only — users from other contexts still need whitelist entry |
+
+> Note: Groups must be explicitly listed in `ALLOWED_CHATS`. The bot does NOT auto-respond in every group it is added to — only in pre-configured groups.
 
 ## 4. Key User Flows
 
@@ -110,10 +112,14 @@ idle → controlling (user sends /connect <other_bot>)
 idle → idle_blocked (sibling instance becomes busy)
 idle_blocked → idle (sibling instance becomes idle)
 connected → in_project_user_control (user sends /do)
+connected → idle (user sends /disconnect)
 in_project_user_control → connected (OpenCode finishes or /disconnect)
-controlling → in_project_external_control (remote bot sends /do via control channel)
-in_project_external_control → controlling (remote task finishes or /force_disconnect)
+connected → in_project_external_control (remote bot sends /do via control channel)
+in_project_external_control → connected (remote task finishes or /force_disconnect)
+controlling → idle (/disconnect or /force_disconnect)
 any → idle (/clear_state)
+connected → idle (SESSION_TIMEOUT)
+controlling → idle (SESSION_TIMEOUT)
 ```
 
 ## 6. Message Accumulation Model
@@ -150,15 +156,16 @@ any → idle (/clear_state)
 
 ## 9. Decentralized State Protocol
 
-### State Chat as Event Log
-- Telegram group chat serves as an append-only event log
-- Each bot reads chat history on startup to reconstruct state
-- Bots identify their own messages by their unique ID
+### State Chat as Broadcast Channel
+- Telegram group chat serves as a communication channel between bots
+- Standard Telegram Bot API cannot read chat history, so bots cannot replay history on startup
+- Each bot publishes its state on startup and periodically (60s rebroadcast)
+- Bots discover each other via ping/bot_info exchange
 - State messages use delimiters: `<--state--> ... </--state-->`
 
 ### Bot Discovery
-- `/list_bots` triggers a ping; bots respond with pong
-- `/list_projects` triggers a project info request; each connected bot instance responds with its project details (ID, name, description, path, current state)
+- `/list_bots` triggers a ping; bots respond with `<--bot_info-->{json}</--bot_info-->`
+- `/list_projects` triggers the same ping; project details extracted from bot_info
 - Responses build the available bots/projects list
 - Timeout-based: bots that don't respond within N seconds are considered offline
 
@@ -180,16 +187,17 @@ any → idle (/clear_state)
 |----------|----------|-------------|
 | `BOT_TOKEN` | Yes | Telegram Bot API token |
 | `BOT_ID` | Yes | Unique identifier for this bot instance |
+| `BOT_TOKEN_HASH` | No | Hash of BOT_TOKEN for reliable sibling instance detection (auto-computed if absent) |
 | `BOT_NAME` | No | Human-readable name (defaults to BOT_ID) |
 | `PROJECT_DESCRIPTION` | No | Short description of the project |
 | `PROJECT_PATH` | No | Path to project folder for OpenCode |
-| `STATE_CHAT_ID` | No | Telegram chat ID for state sync (priority) |
-| `STATE_CHAT_NAME` | No | Telegram chat username/title for state sync |
+| `STATE_CHAT_ID` | No | Telegram chat ID (numeric) for state sync (priority over name) |
+| `STATE_CHAT_NAME` | No | Telegram chat username for state sync (used if ID not set) |
 | `OPENCODE_PATH` | No | Path to OpenCode binary (defaults to `opencode`) |
 | `MINIMAX_API_KEY` | No | API key for MiniMax speech recognition |
-| `SESSION_TIMEOUT` | No | Seconds before idle session expires |
+| `SESSION_TIMEOUT` | No | Seconds of inactivity before auto-disconnect (default 3600) |
 | `ALLOWED_USERS` | No | Comma-separated list of Telegram user IDs allowed in private chats |
-| `ALLOWED_CHATS` | No | Comma-separated list of chat IDs/names where bot is allowed to operate |
+| `ALLOWED_CHATS` | No | Comma-separated list of chat IDs where bot responds to all members |
 
 ## 10. Edge Cases & Considerations
 

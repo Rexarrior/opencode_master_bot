@@ -59,8 +59,14 @@
         │
         ▼
 ┌──────────────────┐
-│  OpenCode CLI    │
-│  (subprocess)    │
+│  OpenCode Serve  │  (background process, started on bot startup)
+│  (HTTP server)   │
+└────────┬─────────┘
+         │ localhost:<port>
+         ▼
+┌──────────────────┐
+│  OpenCode Run    │  (short-lived client process per task)
+│  --attach ...    │
 └──────────────────┘
 ```
 
@@ -151,6 +157,11 @@ opencode_bot/
 ### 4.1 BotState
 
 ```python
+from pydantic import BaseModel, Field, model_validator
+from enum import Enum
+from collections import defaultdict
+import time
+
 class BotStatus(str, Enum):
     IDLE = "idle"
     IDLE_BLOCKED = "idle_blocked"
@@ -158,6 +169,12 @@ class BotStatus(str, Enum):
     IN_PROJECT_USER_CONTROL = "in_project_user_control"
     IN_PROJECT_EXTERNAL_CONTROL = "in_project_external_control"
     CONTROLLING = "controlling"
+
+BUSY_STATUSES = [
+    BotStatus.IN_PROJECT_USER_CONTROL,
+    BotStatus.IN_PROJECT_EXTERNAL_CONTROL,
+    BotStatus.CONTROLLING,
+]
 
 class BotState(BaseModel):
     bot_id: str
@@ -169,8 +186,14 @@ class BotState(BaseModel):
     controlled_by_bot: str | None = None     # bot_id of gateway that controls us
     controlling: str | None = None           # bot_id we are controlling (if gateway)
     last_prompt: str | None = None           # last prompt for /repeat
-    last_prompt_user: str | None = None      # who sent the last prompt
-    updated_at: float                        # timestamp
+    last_prompt_user: int | None = None      # user_id who sent the last prompt
+    updated_at: float = Field(default_factory=time.time)
+
+    @model_validator(mode="after")
+    def normalize_bot_name(self):
+        if not self.bot_name:
+            self.bot_name = self.bot_id
+        return self
 ```
 
 ### 4.2 Config
@@ -179,34 +202,34 @@ class BotState(BaseModel):
 class BotConfig(BaseModel):
     bot_token: str
     bot_id: str
+    bot_token_hash: str = ""               # hash of bot_token for sibling detection
     bot_name: str = ""
     project_description: str = ""
     project_path: str = ""
-    state_chat_id: str | None = None
-    state_chat_name: str | None = None
+    state_chat_id: int | None = None       # numeric chat ID
+    state_chat_name: str | None = None     # chat username (e.g. "my_group")
     opencode_path: str = "opencode"
     minimax_api_key: str | None = None
     session_timeout: int = 3600
     allowed_users: list[int] = []
-    allowed_chats: list[str] = []
+    allowed_chats: set[str] = set()        # stringified chat IDs
 ```
 
 ### 4.3 Protocol Messages
 
 ```python
 # All protocol messages are plain text in Telegram with delimiters
+# Claim and accept include both sender and target for self-contained protocol
 
 # Discovery
-PING = "<--ping--/>"
-PONG = "<--pong--/>"
-BOT_INFO = "<--bot_info-->{json}</--bot_info-->"  # bot_id, bot_name, project_description, project_path, status
-LIST_PROJECTS = "<--list_projects--/>"
-PROJECT_INFO = "<--project_info-->{json}</--project_info-->"  # same payload as BOT_INFO
+PING = "<--ping--></--ping-->"
+BOT_INFO = "<--bot_info-->{json}</--bot_info-->"
 
-# Connection
-CLAIM_CONNECTION = "<--claim_connection-->{bot_id}</--claim_connection>"
-ACCEPT_CONNECTION = "<--accept_connection-->{bot_id}</--accept_connection>"
-BREAK_CONNECTION = "<--break_connection-->accept</--break_connection>"
+# Connection (claim includes from_id for self-contained protocol)
+CLAIM_CONNECTION = "<--claim_connection-->{\"target\":\"<target>\",\"from\":\"<from>\"}</--claim_connection>"
+ACCEPT_CONNECTION = "<--accept_connection-->{\"from\":\"<worker>\"}</--accept_connection>"
+BREAK_CONNECTION = "<--break_connection-->{\"from\":\"<gateway>\"}</--break_connection>"
+BREAK_CONNECTION_ACCEPT = "<--break_connection_accept-->{\"from\":\"<worker>\"}</--break_connection_accept>"
 
 # Control
 CONTROL = "<--control-->{text}</--control-->"
@@ -219,58 +242,99 @@ STATE_SUFFIX = "</--state-->"
 
 ## 5. Key Component Details
 
+### 5.0 Protocol Message Parser
+
+```python
+import re
+import json
+
+# Protocol delimiters — all use <--tag-->payload</--tag--> format
+_PROTOCOL_PATTERN = r'<--(?P<tag>\w+)-->(?P<payload>.*?)</--\1-->'
+_PROTOCOL_RE = re.compile(_PROTOCOL_PATTERN, re.DOTALL)
+
+class ProtocolMessage:
+    type: str       # "ping", "bot_info", "claim_connection", etc.
+    payload: str | None  # extracted content or None
+
+def parse_protocol_messages(text: str) -> list[ProtocolMessage]:
+    """Extract all protocol messages from a text string.
+    Uses named groups so adding new message types doesn't shift indices."""
+    messages = []
+    for match in _PROTOCOL_RE.finditer(text):
+        tag = match.group("tag")
+        payload = match.group("payload")
+        # ping has empty payload
+        if tag == "ping" and not payload.strip():
+            messages.append(ProtocolMessage(type="ping", payload=None))
+        else:
+            messages.append(ProtocolMessage(type=tag, payload=payload))
+    return messages
+
+def is_protocol_message(text: str) -> bool:
+    """Check if text contains any protocol messages."""
+    return bool(_PROTOCOL_RE.search(text))
+```
+
+The protocol parser runs BEFORE the message accumulator in the handler chain. If a message is purely protocol (no other text), it is routed to the protocol handler and NOT accumulated. If a message contains both protocol and regular text, the protocol parts are handled and the remaining text is accumulated.
+
 ### 5.1 Access Control Middleware
 
+Phase 1 runs in middleware (access check). Phase 2 runs in handler-level decorator (busy check, has access to StateManager).
+
 ```
+PHASE 1 — Middleware (access check):
 Incoming Update
     │
     ▼
 Determine chat type:
 ├── Private chat
-│   └── Check user_id in allowed_users
-│       ├── Yes → continue to busy check
+│   └── Check user_id in config.allowed_users
+│       ├── Yes → pass to Phase 2
 │       └── No → ignore (no response)
 │
 ├── Group chat (non-state)
-│   └── Check chat_id in allowed_chats
-│       ├── Yes → continue to busy check
+│   └── Check str(chat_id) in config.allowed_chats
+│       ├── Yes → pass to Phase 2
 │       └── No → ignore
 │
 ├── State chat
-│   └── Check chat matches state_chat_id or state_chat_name
-│       ├── Yes → continue to busy check
+│   └── Check str(chat_id) == str(config.state_chat_id)
+│       OR chat.username == config.state_chat_name (if state_chat_name set)
+│       ├── Yes → pass to Phase 2
 │       └── No → ignore
 │
 └── Channel/other
     └── ignore
 
-Busy check (after access pass):
+PHASE 2 — Handler-level (busy check):
 ├── Command is /clear_state
 │   └── Always allow (emergency bypass)
 │
-├── Bot is busy (status in [in_project_user_control, in_project_external_control, controlling])
-│   └── Check if update.from_user.id matches controlled_by_user
+├── Bot is busy (state.status in BUSY_STATUSES)
+│   └── Check if update.from_user.id == state.controlled_by_user
 │       ├── Yes → pass
-│       └── No → reject with "Bot is busy, controlled by {controller}"
+│       └── No → reply "Bot is busy, controlled by {controller}"
 │
 └── Bot is idle or connected
     └── pass
 ```
 
+Note: `connected` state does NOT set `controlled_by_user`. Only `in_project_user_control` and `in_project_external_control` set controllers. This means any whitelisted user can send `/do` to a connected bot — the first one to `/do` becomes the controller.
+
 ### 5.2 Message Accumulator
 
 ```python
 class MessageAccumulator:
-    """Per-user message buffer."""
+    """Per-user message buffer. User IDs are int (Telegram user_id)."""
 
     def __init__(self):
-        self._buffers: dict[str, list[str]] = defaultdict(list)
-        self._last_prompts: dict[str, str] = {}  # user_id -> last prompt
+        self._buffers: dict[int, list[str]] = defaultdict(list)
+        self._last_prompts: dict[int, str] = {}  # user_id -> last prompt
 
-    def add(self, user_id: str, text: str):
+    def add(self, user_id: int, text: str):
         self._buffers[user_id].append(text)
 
-    def get_and_clear(self, user_id: str) -> str:
+    def get_and_clear(self, user_id: int) -> str:
         """Get accumulated text and clear buffer. Saves to last_prompts."""
         parts = self._buffers.pop(user_id, [])
         prompt = "\n".join(parts)
@@ -278,120 +342,225 @@ class MessageAccumulator:
             self._last_prompts[user_id] = prompt
         return prompt
 
-    def get_last_prompt(self, user_id: str) -> str | None:
+    def get_last_prompt(self, user_id: int) -> str | None:
         return self._last_prompts.get(user_id)
 
-    def clear(self, user_id: str):
+    def clear(self, user_id: int):
         self._buffers.pop(user_id, None)
+
+    def is_empty(self, user_id: int) -> bool:
+        return len(self._buffers.get(user_id, [])) == 0
 ```
 
-### 5.3 OpenCode Runner
+### 5.3 OpenCode Server + Runner
+
+**CRITICAL FINDING**: `opencode run` without `--attach` always fails with "Session not found". The CLI requires a running `opencode serve` backend.
+
+**Architecture**: Two-process model:
+1. `opencode serve --port <random>` — headless server, started once on bot startup, runs in background
+2. `opencode run --attach http://localhost:<port> [--continue] [--format json] "<prompt>"` — client calls
 
 ```python
 import re
+import asyncio
+import json
+from typing import Callable, Awaitable
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
+_PORT_RE = re.compile(r'localhost[:/](\d+)')
 
 def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub('', text)
 
-class OpenCodeRunner:
-    """Manages OpenCode subprocess execution with streaming."""
+class OpenCodeServer:
+    """Manages the opencode serve background process."""
 
     def __init__(self, config: BotConfig):
         self.config = config
         self._process: asyncio.subprocess.Process | None = None
+        self._port: int | None = None
+        self._base_url: str | None = None
+
+    async def start(self) -> str:
+        """Start opencode serve, return base URL."""
+        self._process = await asyncio.create_subprocess_exec(
+            "opencode", "serve",
+            "--port", "0",  # random port
+            "--hostname", "127.0.0.1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL,
+            cwd=self.config.project_path or None,
+        )
+        # Read stderr to find the assigned port
+        self._port = await self._read_port_from_stderr(timeout=30.0)
+        self._base_url = f"http://127.0.0.1:{self._port}"
+        # Drain stderr in background to prevent pipe buffer fill
+        asyncio.create_task(self._drain_stderr())
+        return self._base_url
+
+    async def _read_port_from_stderr(self, timeout: float) -> int:
+        """Read stderr lines until we find the port number."""
+        import time
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            try:
+                line = await asyncio.wait_for(
+                    self._process.stderr.readline(), timeout=1.0
+                )
+                text = line.decode("utf-8", errors="replace")
+                match = _PORT_RE.search(text)
+                if match:
+                    return int(match.group(1))
+            except asyncio.TimeoutError:
+                continue
+            except Exception:
+                pass
+        raise TimeoutError("Could not detect opencode serve port from stderr")
+
+    async def _drain_stderr(self):
+        """Background task to drain stderr pipe and prevent buffer fill."""
+        try:
+            while True:
+                line = await self._process.stderr.readline()
+                if not line:
+                    break
+        except Exception:
+            pass
+
+    async def stop(self):
+        if self._process:
+            self._process.kill()
+            await self._process.wait()
+
+    @property
+    def base_url(self) -> str:
+        if not self._base_url:
+            raise RuntimeError("Server not started")
+        return self._base_url
+
+
+class OpenCodeRunner:
+    """Manages OpenCode client execution with streaming."""
+
+    def __init__(self, server: OpenCodeServer, config: BotConfig):
+        self.server = server
+        self.config = config
+        self._process: asyncio.subprocess.Process | None = None
         self._running = False
-        self._last_response: str = ""  # stored for session continuity
 
     async def run(
         self,
         prompt: str,
         on_chunk: Callable[[str], Awaitable[None]],
+        continue_session: bool = False,
         timeout: float = 600.0,
     ) -> str:
         """
-        Run OpenCode with prompt.
+        Run OpenCode with prompt via attach.
         Streams output chunks via on_chunk callback.
-        Returns final output.
+        Returns final text response.
+
+        Uses: opencode run --attach <url> [--continue] [--format json] -- "<prompt>"
         """
-        args = [
-            self.config.opencode_path,
-            "-p", prompt,
-            "-q",  # quiet mode, no spinner
-        ]
-        if self.config.project_path:
-            args.extend(["-c", self.config.project_path])
+        args = ["opencode", "run", "--attach", self.server.base_url]
+        if continue_session:
+            args.append("--continue")
+        args.extend(["--format", "json", "--", prompt])
 
         self._process = await asyncio.create_subprocess_exec(
             *args,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            stdin=asyncio.subprocess.DEVNULL,  # prevent hanging on interactive prompts
+            stderr=asyncio.subprocess.STDOUT,  # merge stderr to avoid deadlock
+            stdin=asyncio.subprocess.DEVNULL,
             cwd=self.config.project_path or None,
         )
         self._running = True
 
-        full_output = []
+        full_text = []
+        start_time = asyncio.get_event_loop().time()
         try:
             async for line in self._process.stdout:
-                text = strip_ansi(line.decode("utf-8", errors="replace"))
-                full_output.append(text)
-                await on_chunk(text)
+                elapsed = asyncio.get_event_loop().time() - start_time
+                remaining = timeout - elapsed
+                if remaining <= 0:
+                    await self.kill()
+                    raise asyncio.TimeoutError("OpenCode run exceeded timeout")
+                raw = line.decode("utf-8", errors="replace").strip()
+                if not raw:
+                    continue
+                for event_text in raw.split("\n"):
+                    event_text = strip_ansi(event_text).strip()
+                    if not event_text:
+                        continue
+                    try:
+                        event = json.loads(event_text)
+                        if event.get("type") == "text":
+                            text = event["part"]["text"]
+                            full_text.append(text)
+                            await on_chunk(text)
+                    except json.JSONDecodeError:
+                        pass  # Non-JSON line (model name, etc.)
 
-            stderr_output = await self._process.stderr.read()
-            await asyncio.wait_for(self._process.wait(), timeout=timeout)
+            await self._process.wait()
         except asyncio.TimeoutError:
             await self.kill()
             raise
         finally:
             self._running = False
 
-        self._last_response = "".join(full_output)
-        return self._last_response
+        if self._process.returncode != 0:
+            raise OpenCodeError(
+                f"OpenCode exited with code {self._process.returncode}"
+            )
+
+        return "".join(full_text)
 
     async def kill(self):
+        """Kill the running client process."""
         if self._process and self._running:
-            self._process.kill()
-            await self._process.wait()
-            self._running = False
+            try:
+                self._process.kill()
+                await self._process.wait()
+            except ProcessLookupError:
+                pass  # already dead
+        self._running = False
 
-    def get_last_response(self) -> str:
-        return self._last_response
+class OpenCodeError(Exception):
+    pass
 ```
 
 ### 5.4 State Chat Client
 
 ```python
+import json
+
 class StateChatClient:
     """Reads/writes state to Telegram group chat."""
 
-    def __init__(self, bot: Bot, chat_id: int):
+    def __init__(self, bot: Bot, config: BotConfig):
         self.bot = bot
-        self.chat_id = chat_id
-        self._known_bots: dict[str, BotInfo] = {}  # bot_id -> info
-        self._last_seen_offset = 0
-        self._pong_event: asyncio.Event | None = None
+        self.chat_id = int(config.state_chat_id) if config.state_chat_id else None
+        self.config = config
+        self._known_bots: dict[str, dict] = {}  # bot_id -> info dict
 
     async def publish_state(self, state: BotState):
         """Publish state as JSON in chat."""
         json_text = state.model_dump_json()
-        message = f"<--state-->{json_text}</--state-->"
-        chunks = self._split_message(message)
-        for chunk in chunks:
+        message = f"{STATE_PREFIX}{json_text}{STATE_SUFFIX}"
+        for chunk in self._split_message(message):
             await self.bot.send_message(self.chat_id, chunk)
 
-    async def send_ping(self, wait_timeout: float = 10.0) -> list[BotInfo]:
-        """Send ping, collect bot_info responses with timeout."""
-        self._pong_event = asyncio.Event()
-        await self.bot.send_message(self.chat_id, "<--ping--/>")
-        # Wait for timeout; handlers populate _known_bots from bot_info messages
+    async def send_ping(self, wait_timeout: float = 10.0) -> list[dict]:
+        """Send ping, wait for bot_info responses."""
+        self._known_bots.clear()
+        await self.bot.send_message(self.chat_id, PING)
         await asyncio.sleep(wait_timeout)
         return list(self._known_bots.values())
 
-    async def send_pong(self):
-        """Send bare pong (legacy, kept for compatibility)."""
-        await self.bot.send_message(self.chat_id, "<--pong--/>")
+    def register_bot_info(self, info: dict):
+        """Called by protocol message handler when bot_info arrives."""
+        self._known_bots[info["bot_id"]] = info
 
     async def send_bot_info(self, state: BotState):
         """Send full bot info for discovery."""
@@ -400,14 +569,30 @@ class StateChatClient:
             "bot_name": state.bot_name,
             "project_description": state.project_description,
             "project_path": state.project_path,
-            "status": state.status,
+            "status": state.status.value,
+            "bot_token_hash": self.config.bot_token_hash,
         }
-        json_text = json.dumps(info)
-        msg = f"<--bot_info-->{json_text}</--bot_info-->"
+        msg = f"<--bot_info-->{json.dumps(info)}</--bot_info-->"
         await self.bot.send_message(self.chat_id, msg)
 
-    async def send_claim_connection(self, target_bot_id: str):
-        msg = f"<--claim_connection-->{target_bot_id}</--claim_connection>"
+    async def send_claim_connection(self, target_bot_id: str, from_bot_id: str):
+        payload = json.dumps({"target": target_bot_id, "from": from_bot_id})
+        msg = f"<--claim_connection-->{payload}</--claim_connection>"
+        await self.bot.send_message(self.chat_id, msg)
+
+    async def send_accept_connection(self, from_bot_id: str):
+        payload = json.dumps({"from": from_bot_id})
+        msg = f"<--accept_connection-->{payload}</--accept_connection>"
+        await self.bot.send_message(self.chat_id, msg)
+
+    async def send_break_connection(self, from_bot_id: str):
+        payload = json.dumps({"from": from_bot_id})
+        msg = f"<--break_connection-->{payload}</--break_connection>"
+        await self.bot.send_message(self.chat_id, msg)
+
+    async def send_break_connection_accept(self, from_bot_id: str):
+        payload = json.dumps({"from": from_bot_id})
+        msg = f"<--break_connection_accept-->{payload}</--break_connection_accept>"
         await self.bot.send_message(self.chat_id, msg)
 
     async def send_control(self, text: str):
@@ -417,6 +602,35 @@ class StateChatClient:
     async def send_control_response(self, text: str):
         msg = f"<--control_response-->{text}</--control_response>"
         await self.bot.send_message(self.chat_id, msg)
+
+    def _split_message(self, text: str, limit: int = 4096) -> list[str]:
+        """Split message respecting Telegram 4096 char limit.
+        Does not split in the middle of protocol delimiters (opening or closing)."""
+        if len(text) <= limit:
+            return [text]
+        chunks = []
+        start = 0
+        delimiters = [
+            "</--state-->", "</--bot_info-->",
+            "</--claim_connection>", "</--accept_connection>",
+            "</--break_connection>", "</--break_connection_accept>",
+            "</--control-->", "</--control_response-->",
+            "<--state-->", "<--bot_info-->",
+            "<--claim_connection-->", "<--accept_connection-->",
+            "<--break_connection-->", "<--break_connection_accept-->",
+            "<--control-->", "<--control_response-->",
+        ]
+        while start < len(text):
+            end = min(start + limit, len(text))
+            if end < len(text):
+                for delim in delimiters:
+                    pos = text.rfind(delim, start, end)
+                    if pos > start:
+                        end = pos + len(delim)
+                        break
+            chunks.append(text[start:end])
+            start = end
+        return chunks
 ```
 
 ### 5.5 Connection Manager
@@ -424,11 +638,18 @@ class StateChatClient:
 ```
 Gateway Bot                    State Chat                    Worker Bot
     │                              │                              │
-    │── claim_connection(A) ──────>│                              │
-    │                              │── claim_connection(A) ──────>│
+    │── claim_connection           │                              │
+    │  {target:"A",from:"G"} ─────>│                              │
+    │                              │── claim_connection ─────────>│
+    │                              │  {target:"A",from:"G"}       │
     │                              │                              │
-    │                              │<── accept_connection(G) ─────│
-    │<── accept_connection(G) ─────│                              │
+    │                              │  (atomic: check idle, set    │
+    │                              │   controlled_by_bot="G")     │
+    │                              │                              │
+    │                              │<── accept_connection ────────│
+    │                              │  {from:"A"}                  │
+    │<── accept_connection ────────│                              │
+    │  {from:"A"}                  │                              │
     │                              │                              │
     │── control("fix bug") ───────>│                              │
     │                              │── control("fix bug") ───────>│
@@ -451,27 +672,48 @@ Gateway Bot                    State Chat                    Worker Bot
     │                              │<── control_response(accept) ─│
     │<── control_response(accept) ─│                              │
     │                              │                              │
-    │── break_connection ──────────>│                              │
-    │ (gateway initiates break)    │                              │
+    │── break_connection ─────────>│                              │
+    │  {from:"G"}                  │                              │
     │                              │── break_connection ─────────>│
-    │                              │<── break_connection(accept) ─│
-    │<── break_connection(accept) ─│                              │
+    │                              │  {from:"G"}                  │
+    │                              │                              │
+    │                              │<── break_connection_accept ──│
+    │                              │  {from:"A"}                  │
+    │<── break_connection_accept ──│                              │
+    │  {from:"A"}                  │                              │
 ```
 
-Teardown is initiated by the Gateway. Gateway sends `/disconnect` control message, Worker accepts and responds. Then Gateway sends `break_connection` to finalize. Worker responds with `break_connection(accept)`. Both sides reset state.
+**Atomic claim handling**: Worker uses `asyncio.Lock` to atomically check status and set `controlled_by_bot` before sending accept. If two Gateways claim simultaneously, only the first lock-acquirer succeeds; the second finds the Worker already busy and silently ignores the claim.
+
+Teardown is initiated by the Gateway. Gateway sends `/disconnect` control message, Worker accepts and responds. Then Gateway sends `break_connection` to finalize. Worker responds with `break_connection_accept`. Both sides reset state.
 
 ## 6. Important Technical Notes
 
-### 6.1 OpenCode Session Continuity
+### 6.1 OpenCode Server + Client Architecture
 
-OpenCode non-interactive mode creates a **new session per run**. Each run is independent. To achieve session continuity:
+**Verified behavior** (tested on live system):
+- `opencode run "prompt"` — ALWAYS fails with "Session not found"
+- `opencode serve` — starts headless HTTP server on a port
+- `opencode run --attach http://localhost:<port> "prompt"` — works, creates session
+- `opencode run --attach ... --continue "prompt"` — works, continues last session
+- `opencode run --attach ... --format json "prompt"` — outputs JSON events (NDJSON)
 
-**Approach**: Include previous context in the prompt.
-- Store the last OpenCode response in `OpenCodeRunner._last_response`
-- On next `/do`, prepend: `Previous context: {last_response}\n\nNew task: {new_prompt}`
-- The `/repeat` command re-sends the exact same prompt
+**JSON event format** (`--format json`):
+```
+{"type":"step_start",...}
+{"type":"text","part":{"text":"answer text","time":{"start":...,"end":...}}}
+{"type":"step_finish","part":{"cost":0.001,"tokens":{...}}}
+```
 
-This is a pragmatic workaround. OpenCode's `.opencode/sessions` stores session data for interactive mode but non-interactive runs do not continue previous sessions.
+**Architecture**: The bot starts `opencode serve` once on startup (background process), then uses `opencode run --attach` for each task.
+
+**Session continuity**:
+- First `/do`: `opencode run --attach <url> --format json -- "<prompt>"` (creates new session)
+- Subsequent `/do`: `opencode run --attach <url> --continue --format json -- "<prompt>"` (continues)
+- `/new`: run without `--continue` (creates fresh session)
+- `/repeat`: re-run same prompt with `--continue`
+
+**Server lifecycle**: Started on bot startup, killed on bot shutdown. Port auto-assigned (`--port 0`).
 
 ### 6.2 State Chat Discovery
 
@@ -498,12 +740,14 @@ class StreamBatcher:
     def __init__(self, send_fn, interval=5.0):
         self.send_fn = send_fn
         self.interval = interval
-        self._buffer = []
+        self._buffer: list[str] = []
         self._task: asyncio.Task | None = None
-        self._stopped = False
+        self._stop_event = asyncio.Event()
 
     async def start(self):
-        self._stopped = False
+        if self._task and not self._task.done():
+            raise RuntimeError("StreamBatcher already started")
+        self._stop_event.clear()
         self._task = asyncio.create_task(self._flush_loop())
 
     async def add(self, chunk: str):
@@ -511,11 +755,15 @@ class StreamBatcher:
 
     async def _flush_loop(self):
         try:
-            while not self._stopped:
-                await asyncio.sleep(self.interval)
-                await self._flush()
+            while not self._stop_event.is_set():
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self.interval)
+                except asyncio.TimeoutError:
+                    await self._flush()
+            # Final flush after stop
+            await self._flush()
         except asyncio.CancelledError:
-            await self._flush()  # final flush on cancel
+            await self._flush()
 
     async def _flush(self):
         if not self._buffer:
@@ -525,14 +773,12 @@ class StreamBatcher:
         await self.send_fn(text)
 
     async def flush_and_stop(self):
-        self._stopped = True
-        await self._flush()
+        self._stop_event.set()
         if self._task:
-            self._task.cancel()
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+                await asyncio.wait_for(self._task, timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self._task.cancel()
 ```
 
 `flush_and_stop` is called by the handler when OpenCode completes or on `/force_disconnect`. It is also called in the bot's shutdown lifecycle to prevent task leaks.
@@ -549,7 +795,7 @@ A periodic rebroadcast task runs every 60s to ensure eventual consistency after 
 Voice message received
     │
     ▼
-Download file via bot.download(file_id)
+Download file via bot.download(file_id) → tempfile (auto-deleted)
     │
     ▼
 Check minimax_api_key configured
@@ -563,56 +809,81 @@ Send audio to MiniMax Speech Recognition API
 Parse response
     ├── Success → add transcribed text to accumulator
     └── Error → reply "Could not transcribe voice", ignore message
+    │
+    ▼
+Temp file automatically cleaned up (tempfile.NamedTemporaryFile delete=True)
 ```
 
 ## 7. State Machine (Detailed)
 
+Two distinct roles:
+- **Worker**: receives tasks, runs OpenCode. States: idle, idle_blocked, connected, in_project_user_control, in_project_external_control
+- **Gateway**: forwards user tasks to Worker. States: idle, controlling
+
 ```
-                    ┌─────────────────────────────────────────┐
-                    │                                         │
-                    ▼                                         │
-    ┌──────┐    /connect     ┌───────────┐                   │
-    │ IDLE │ ──────────────> │ CONNECTED │                   │
-    └──┬───┘                 └─────┬─────┘                   │
-       │                           │                         │
-       │ /connect <other>          │ /do                     │
-       ▼                           ▼                         │
- ┌───────────────┐          ┌────────────────────┐            │
- │  CONTROLLING  │◄─────────│ IN_PROJECT_USER_   │            │
- └───────┬───────┘          │     CONTROL        │            │
-         │                  └────────────────────┘            │
-         │ /do (from remote)                                  │
-         ▼                                                    │
- ┌───────────────────────────┐                                │
- │ IN_PROJECT_EXTERNAL_CONTROL│                                │
- └───────────┬───────────────┘                                │
-             │                                                │
-             │ /disconnect or /force_disconnect or done       │
-             ▼                                                │
-     (back to previous state)                                 │
-                                                              │
-     /disconnect from CONNECTED ───> IDLE                     │
-     /disconnect from CONTROLLING ──> IDLE                    │
-     /clear_state from any state ───> IDLE                    │
-     idle → idle_blocked (sibling busy)                       │
-     idle_blocked → idle (sibling idle)                       │
+WORKER STATE MACHINE:
+
+    ┌──────┐   /connect (own)   ┌───────────┐
+    │ IDLE │ ─────────────────> │ CONNECTED │
+    └──┬───┘                    └─────┬─────┘
+       │                              │
+       │ /connect <other>             │ /do (direct user)
+       ▼                              ▼
+ ┌───────────────┐          ┌────────────────────┐
+ │  CONTROLLING  │          │ IN_PROJECT_USER_   │
+ │  (Gateway)    │          │     CONTROL        │
+ └───────────────┘          └────────────────────┘
+                                    │
+                                    │ done or /disconnect
+                                    ▼
+                              back to CONNECTED
+
+
+WORKER receiving external control:
+
+    ┌───────────┐   control /do    ┌───────────────────────────┐
+    │ CONNECTED │ ───────────────> │ IN_PROJECT_EXTERNAL_CONTROL│
+    └───────────┘                  └───────────────┬───────────┘
+                                                   │
+                                  done or /disconnect or /force_disconnect
+                                                   ▼
+                                             back to CONNECTED
+
+
+GATEWAY STATE MACHINE:
+
+    ┌──────┐   /connect <bot>   ┌───────────────┐
+    │ IDLE │ ─────────────────> │  CONTROLLING  │
+    └──────┘                    └───────┬───────┘
+                                        │
+                          /disconnect or /force_disconnect
+                                        ▼
+                                      IDLE
+
+
+COMMON TRANSITIONS:
+    any → idle (/clear_state)
+    idle → idle_blocked (sibling busy detected)
+    idle_blocked → idle (sibling became idle)
 ```
 
 ### State + controlled_by invariant
 
-| Status | controlled_by_user | controlled_by_bot | controlling |
-|--------|-------------------|-------------------|-------------|
-| idle | None | None | None |
-| idle_blocked | None | None | None |
-| connected | user_id | None | None |
-| in_project_user_control | user_id | None | None |
-| in_project_external_control | None | bot_id (gateway) | None |
-| controlling | None | None | bot_id (worker) |
+| Status | Role | controlled_by_user | controlled_by_bot | controlling |
+|--------|------|-------------------|-------------------|-------------|
+| idle | Worker/Gateway | None | None | None |
+| idle_blocked | Worker | None | None | None |
+| connected | Worker | None | None | None |
+| in_project_user_control | Worker | user_id | None | None |
+| in_project_external_control | Worker | None | bot_id (gateway) | None |
+| controlling | Gateway | None | None | bot_id (worker) |
+
+Note: `connected` means the bot is ready to receive tasks but no one has claimed it yet. Any whitelisted user can send `/do`. The first `/do` sets `controlled_by_user` and transitions to `in_project_user_control`.
 
 ### Streaming Prefix for Gateway Mode
 
 When a Gateway bot relays OpenCode output from a Worker, all streamed messages are prefixed:
-`<подключен к {BOT_NAME}> {output}`
+`<connected to {BOT_NAME}> {output}`
 
 This prefix is applied in the gateway handler before sending chunks to the user, not in the StreamBatcher.
 
@@ -789,27 +1060,38 @@ def state(config):
 - /repeat → last_prompt re-executed
 - /new → buffer cleared, last_prompt preserved
 - Empty buffer + /do → error message, no OpenCode call
+- Two users send messages simultaneously, /do from user A only executes user A's buffer
 
 **State Transitions:**
 - idle + /connect → connected
 - idle + /connect <other> → controlling
-- connected + /do → in_project_user_control
+- connected + /do → in_project_user_control (sets controlled_by_user)
+- connected + /do (from gateway) → in_project_external_control (sets controlled_by_bot)
 - connected + /disconnect → idle
-- in_project_user_control + done → connected
-- controlling + remote /do → in_project_external_control
+- in_project_user_control + done → connected (clears controlled_by_user)
+- in_project_external_control + done → connected (clears controlled_by_bot)
 - controlling + /disconnect → idle
-- in_project_external_control + done → controlling
 - Any + /clear_state → idle
-- idle + sibling busy → idle_blocked
+- idle + sibling busy → idle_blocked (matched by bot_token_hash)
 - idle_blocked + sibling idle → idle
+- connected + SESSION_TIMEOUT → idle
+- controlling + SESSION_TIMEOUT → idle
+- Concurrent transitions serialized by asyncio.Lock
 
-**OpenCode Runner:**
-- Successful run → full output returned, ANSI stripped
+**OpenCode Server + Runner:**
+- Server starts, port detected from stderr
+- Runner connects to server, returns text
+- JSON events parsed correctly (step_start, text, step_finish)
+- Run with --continue → session continued
 - Streaming → chunks delivered via callback
-- Error (exit code 1) → error reported
-- Kill → process terminated
-- Timeout → process killed, exception raised
+- Error (exit code non-zero) → OpenCodeError raised
+- Kill → client process terminated
+- Timeout → process killed from start time (not after streaming)
 - stdin=DEVNULL → no hanging on prompts
+- stderr merged into stdout → no deadlock
+- Server killed on bot shutdown
+- Runner handles non-JSON lines gracefully
+- Server failure at startup → bot starts in degraded mode
 
 **Protocol Parsing:**
 - Valid ping → parsed as PING
@@ -818,12 +1100,17 @@ def state(config):
 - Valid control message → text extracted
 - Valid control_response → text extracted
 - Valid claim/accept/break → parsed correctly
-- Malformed message → ignored
+- Malformed message → ignored (no crash)
 - Control message from non-controlling bot → ignored
+- Protocol message embedded in regular text → protocol handled, text accumulated
+- Multiple protocol messages in one Telegram message → all parsed
+- Truncated protocol message → ignored
+- Protocol message with JSON containing delimiter characters → handled by regex boundaries
+- Case sensitivity of delimiters → case-sensitive match
 
 **Discovery:**
 - /list_bots → sends ping, collects bot_info, formats list
-- /list_projects → sends list_projects, collects project_info, formats table
+- /list_projects → sends ping, collects bot_info, formats table with project details
 - Timeout on discovery → returns what was collected, notes missing bots
 
 **Connection:**
@@ -840,6 +1127,19 @@ def state(config):
 - Messages forwarded as control
 - /do triggers execution, output prefixed
 - /disconnect resets state, sends break
+
+**Voice:**
+- Voice downloaded, transcribed, added to buffer
+- Temp file cleaned up after transcription
+- Missing API key → error message
+- API error → error message, buffer unchanged
+
+**StreamBatcher:**
+- Collects chunks, flushes on interval
+- Flushes remaining on stop
+- No flush if buffer empty
+- Double start raises RuntimeError
+- Task does not leak on shutdown
 
 ### 9.4 Mocking Strategy
 
@@ -870,18 +1170,22 @@ def mocked_bot():
 
 | Error | Handling |
 |-------|----------|
-| OpenCode not found | Log error, notify user, stay in current state |
-| OpenCode crash (exit 1) | Report error, wait for next prompt, stay connected |
-| OpenCode timeout | Kill process, report timeout, stay connected |
+| OpenCode not found | Log error, notify user, start bot in degraded mode (without OpenCode) |
+| OpenCode serve fails to start | Log error, start bot in degraded mode, notify on /start |
+| OpenCode crash (exit non-zero) | Report error, wait for next prompt, stay connected |
+| OpenCode timeout | Kill client process, report timeout, stay connected |
 | MiniMax API error | Report error, voice message ignored, prompt buffer unchanged |
 | State chat unreachable | Log warning, continue operating without state sync |
 | Connection handshake timeout | Report timeout, return to idle/controlling |
-| Force disconnect | Kill subprocess, reset state, notify both sides |
+| Force disconnect | Kill OpenCode client process, reset state, notify both sides |
 | Duplicate bot ID | Log warning, both instances operate independently |
-| Message too long (>4096) | Split into multiple Telegram messages |
+| Message too long (>4096) | Split into multiple Telegram messages via `_split_message` |
 | Empty prompt on /do | Reply "No prompt accumulated. Send your task first." |
 | Control message from non-controlling bot | Ignore and log |
-| ANSI escape sequences in output | Strip before sending to Telegram |
+| ANSI escape sequences in output | Stripped by `strip_ansi()` before sending |
+| Voice temp files | Auto-deleted via `tempfile.NamedTemporaryFile(delete=True)` |
+| Telegram 429 rate limit | Retry with exponential backoff (max 3 retries) |
+| Double-claim race | Atomic try_claim with lock; second claimant silently rejected |
 
 ## 11. Logging
 
