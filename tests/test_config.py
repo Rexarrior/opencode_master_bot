@@ -1,0 +1,50 @@
+"""Tests for config module."""
+
+import hashlib
+import pytest
+from src.bot.config import BotConfig
+
+
+def test_valid_config(config):
+    assert config.bot_token == "test:token"
+    assert config.bot_id == "test-bot-1"
+    assert config.bot_name == "Test Bot"
+    assert config.allowed_users == [123, 456]
+    assert config.allowed_chats == {"-1001234567890"}
+
+
+def test_missing_bot_token_raises():
+    with pytest.raises(Exception):
+        BotConfig(bot_id="test")
+
+
+def test_missing_bot_id_raises():
+    with pytest.raises(Exception):
+        BotConfig(bot_token="test:token")
+
+
+def test_allowed_users_parsed_from_string():
+    cfg = BotConfig(bot_token="t:1", bot_id="b1", allowed_users="123, 456")
+    assert cfg.allowed_users == [123, 456]
+
+
+def test_allowed_users_skips_empty():
+    cfg = BotConfig(bot_token="t:1", bot_id="b1", allowed_users="123,,456")
+    assert cfg.allowed_users == [123, 456]
+
+
+def test_bot_name_defaults_to_bot_id():
+    cfg = BotConfig(bot_token="t:1", bot_id="my-bot")
+    assert cfg.bot_name == "my-bot"
+
+
+def test_bot_token_hash_auto_computed():
+    cfg = BotConfig(bot_token="t:1", bot_id="b1")
+    assert cfg.bot_token_hash != ""
+    assert len(cfg.bot_token_hash) == 64
+
+
+def test_bot_token_hash_preserved():
+    expected = hashlib.sha256(b"t:1").hexdigest()
+    cfg = BotConfig(bot_token="t:1", bot_id="b1", bot_token_hash=expected)
+    assert cfg.bot_token_hash == expected
