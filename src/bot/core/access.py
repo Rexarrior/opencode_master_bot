@@ -35,8 +35,9 @@ def check_busy(state_manager: StateManager):
                 return await fn(message, *args, **kwargs)
 
             state = state_manager.get_state()
-            if state.status.value in BUSY_STATUSES:
-                if state.controlled_by_user != message.from_user.id:
+            if state.status in BUSY_STATUSES:
+                user_id = message.from_user.id if message.from_user else None
+                if state.controlled_by_user != user_id:
                     await message.answer("Bot is busy, controlled by another user.")
                     return
             return await fn(message, *args, **kwargs)
