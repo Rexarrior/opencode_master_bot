@@ -125,8 +125,10 @@ on_pre_process(update):
             raise SkipUpdate()
 
     elif chat_type in ("group", "supergroup"):
-        if str(chat_id) == str(config.state_chat_id):
-            pass  # allow all in state chat
+        if config.state_chat_id and str(chat_id) == str(config.state_chat_id):
+            pass  # allow all in state chat (by ID)
+        elif not config.state_chat_id and config.state_chat_name and chat.username == config.state_chat_name:
+            pass  # allow all in state chat (by name fallback)
         elif str(chat_id) in config.allowed_chats:
             pass  # allow all in allowed groups
         else:
@@ -332,14 +334,12 @@ class TypingKeeper:
 | idle_blocked | controlling | Yes (can act as Gateway even if sibling busy) |
 | connected | in_project_user_control | Yes |
 | connected | in_project_external_control | Yes |
-| connected | idle | Yes |
-| in_project_user_control | connected | Yes |
-| in_project_user_control | connected | Yes (SESSION_TIMEOUT — kill runner) |
+| connected | idle | Yes (user /disconnect) |
+| in_project_user_control | connected | Yes (OpenCode finishes, /disconnect, or SESSION_TIMEOUT — kill runner) |
 | in_project_external_control | connected | Yes |
-| controlling | idle | Yes |
+| controlling | idle | Yes (/disconnect, /force_disconnect, or SESSION_TIMEOUT) |
 | any | idle | Yes (/clear_state) |
 | connected | idle | Yes (SESSION_TIMEOUT) |
-| controlling | idle | Yes (SESSION_TIMEOUT) |
 
 **Tests:**
 - All valid transitions succeed
@@ -351,6 +351,26 @@ class TypingKeeper:
 - SESSION_TIMEOUT triggers auto-disconnect
 - Concurrent transitions serialized by lock
 - try_claim is atomic (no double-claim)
+
+### Step 3.3: Connection Protocol
+
+**File:** `src/bot/services/connection.py`
+
+**Logic:**
+- `claim_connection(target_bot_id)` — send claim, wait for accept (timeout 30s)
+- `handle_claim(claimant_id)` — if idle or connected, accept and update state
+- `handle_accept(acceptor_id)` — mark connection established, transition to controlling
+- `break_connection()` — send break, reset state
+- `handle_break_connection(bot_id)` — respond with break_connection_accept, reset state
+- Handler for incoming protocol messages in state chat
+
+**Tests:**
+- Claim → accept flow completes
+- Claim timeout → error
+- Claim when busy → no response (implicit reject)
+- Break connection resets state
+- Incoming claim handled correctly
+- break_connection → break_connection_accept flow
 
 ### Step 3.4: Protocol Message Handler
 
@@ -393,6 +413,7 @@ class TypingKeeper:
   - `connected` → `idle`
   - `controlling` → `idle` (send break_connection)
   - `in_project_external_control` → `connected` (Gateway crashed, free the Worker)
+  - `in_project_user_control` → `connected` (kill OpenCode runner, clear controlled_by_user)
 - `/clear_state` resets the timer
 
 **Tests:**
@@ -400,24 +421,6 @@ class TypingKeeper:
 - Timeout triggers auto-disconnect from controlling
 - Activity resets timer
 - /clear_state resets timer
-
-**File:** `src/bot/services/connection.py`
-
-**Logic:**
-- `claim_connection(target_bot_id)` — send claim, wait for accept (timeout 30s)
-- `handle_claim(claimant_id)` — if idle or connected, accept and update state
-- `handle_accept(acceptor_id)` — mark connection established, transition to controlling
-- `break_connection()` — send break, reset state
-- `handle_break_connection(bot_id)` — respond with break_connection_accept, reset state
-- Handler for incoming protocol messages in state chat
-
-**Tests:**
-- Claim → accept flow completes
-- Claim timeout → error
-- Claim when busy → no response (implicit reject)
-- Break connection resets state
-- Incoming claim handled correctly
-- break_connection → break_connection_accept flow
 
 ## Phase 4: Bot-to-Bot Control
 
@@ -439,10 +442,12 @@ class TypingKeeper:
 - Message handler when controlling:
   1. Accumulate messages
   2. On `/do`, send as control message
-  3. Stream control responses to user with prefix `<connected to {BOT_NAME}>`
+  3. On `/repeat`, forward as control message (worker uses --continue)
+  4. On `/new`, forward as control message (worker runs without --continue)
+  5. Stream control responses to user with prefix `<connected to {BOT_NAME}>`
 - `/disconnect` handler:
   1. Send control "/disconnect"
-  2. Wait for response
+  2. Wait for response (timeout 30s)
   3. Send break_connection
   4. Reset state
 

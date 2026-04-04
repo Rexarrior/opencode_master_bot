@@ -309,6 +309,9 @@ def is_protocol_message(text: str) -> bool:
 
 The protocol parser runs BEFORE the message accumulator in the handler chain. If a message is purely protocol (no other text), it is routed to the protocol handler and NOT accumulated. If a message contains both protocol and regular text, the protocol parts are handled and the remaining text is accumulated.
 
+**Message priority order** (for routing when multiple protocol messages are in one update):
+`break_connection` > `break_connection_accept` > `claim_connection` > `accept_connection` > `control` > `control_response` > `bot_info` > `state` > `ping`
+
 ### 5.1 Access Control Middleware
 
 Phase 1 runs in middleware (access check). Phase 2 runs in handler-level decorator (busy check, has access to StateManager).
@@ -585,31 +588,32 @@ class StateChatClient:
 
     async def publish_state(self, state: BotState):
         """Publish state as JSON in chat."""
+        if self.chat_id is None:
+            return  # state chat not configured
         json_text = state.model_dump_json()
         message = f"{STATE_PREFIX}{json_text}{STATE_SUFFIX}"
         for chunk in self._split_message(message):
             await self.bot.send_message(self.chat_id, chunk)
 
     async def send_ping(self, wait_timeout: float = 10.0) -> list[dict]:
-        """Send ping, wait for bot_info responses. Uses a lock to prevent
-        concurrent pings from corrupting the discovery process."""
+        """Send ping, wait for bot_info responses."""
+        if self.chat_id is None:
+            return []  # state chat not configured
         async with self._ping_lock:
             return await self._do_ping(wait_timeout)
 
     async def _do_ping(self, wait_timeout: float) -> list[dict]:
         """Internal ping implementation."""
-        discovered: dict[str, dict] = {}
         await self.bot.send_message(self.chat_id, PING)
-        # Snapshot current known bots before ping
-        snapshot = dict(self._known_bots)
         await asyncio.sleep(wait_timeout)
-        # Merge: newly discovered bots override snapshot
-        discovered.update(snapshot)
-        self._known_bots = discovered
+        # _known_bots is populated by register_bot_info() calls from
+        # the protocol handler during the sleep wait
         return list(self._known_bots.values())
 
     def register_bot_info(self, info: dict):
-        """Called by protocol message handler when bot_info arrives."""
+        """Called by protocol message handler when bot_info arrives.
+        Sibling detection and idle_blocked state update is handled
+        in the protocol handler (Section 5.4 / Step 3.4)."""
         self._known_bots[info["bot_id"]] = info
 
     async def send_bot_info(self, state: BotState):
@@ -738,7 +742,7 @@ Gateway Bot                    State Chat                    Worker Bot
 
 **Atomic claim handling**: Worker uses `asyncio.Lock` to atomically check status and set `controlled_by_bot` before sending accept. If two Gateways claim simultaneously, only the first lock-acquirer succeeds; the second finds the Worker already busy and silently ignores the claim.
 
-Teardown is initiated by the Gateway. Gateway sends `/disconnect` control message, Worker transitions to `connected` immediately and responds with `control_response(accept)`. Then Gateway sends `break_connection` to finalize. Worker responds with `break_connection_accept`. Both sides reset state. The Worker is safe to accept new claims immediately after responding to `/disconnect` — the `break_connection` is a cleanup confirmation, not a state transition trigger.
+Teardown is initiated by the Gateway. Gateway sends `/disconnect` control message, Worker transitions to `connected` immediately (killing the OpenCode runner if still running) and responds with `control_response(accept)`. Then Gateway sends `break_connection` to finalize. Worker responds with `break_connection_accept`. Both sides reset state. The Worker is safe to accept new claims immediately after responding to `/disconnect` — the `break_connection` is a cleanup confirmation, not a state transition trigger.
 
 ## 6. Important Technical Notes
 
@@ -747,9 +751,9 @@ Teardown is initiated by the Gateway. Gateway sends `/disconnect` control messag
 **Verified behavior** (tested on live system):
 - `opencode run "prompt"` — ALWAYS fails with "Session not found"
 - `opencode serve` — starts headless HTTP server on a port
-- `opencode run --attach http://localhost:<port> "prompt"` — works, creates session
-- `opencode run --attach ... --continue "prompt"` — works, continues last session
-- `opencode run --attach ... --format json "prompt"` — outputs JSON events (NDJSON)
+- `opencode run --attach http://localhost:<port> --format json -- "<prompt>"` — works, creates session
+- `opencode run --attach ... --continue --format json -- "<prompt>"` — works, continues last session
+- `opencode run --attach ... --format json -- "<prompt>"` — outputs JSON events (NDJSON)
 
 **JSON event format** (`--format json`):
 ```
@@ -770,7 +774,7 @@ Teardown is initiated by the Gateway. Gateway sends `/disconnect` control messag
 
 ### 6.2 State Chat Discovery
 
-**Problem**: Standard Telegram Bot API cannot read chat history (only incoming updates).
+**Problem**: Telegram delivers messages as real-time updates to running bots — bots do not receive message history on startup. Explicit history retrieval (`getMessages`) is possible but impractical for state reconstruction (requires pagination through potentially thousands of unrelated messages).
 
 **Solution**: State broadcast approach — each bot publishes full state on startup and responds to pings with `bot_info` messages.
 
@@ -957,9 +961,11 @@ COMMON TRANSITIONS:
 | connected | Worker | None | None | None |
 | in_project_user_control | Worker | user_id | None | None |
 | in_project_external_control | Worker | None | bot_id (gateway) | None |
-| controlling | Gateway | None | None | bot_id (worker) |
+| controlling | Gateway | user_id (who initiated /connect) | None | bot_id (worker) |
 
 Note: `connected` means the bot is ready to receive tasks but no one has claimed it yet. Any whitelisted user can send `/do`. The first `/do` sets `controlled_by_user` and transitions to `in_project_user_control`. A bot in `idle_blocked` can still act as Gateway (`/connect <other_bot>` → `controlling`).
+
+For `controlling` state, `controlled_by_user` is set to the user who initiated `/connect`. This allows the Phase 2 busy check to correctly identify and allow the controlling user while rejecting other users.
 
 ### Streaming Prefix for Gateway Mode
 
@@ -1139,7 +1145,7 @@ def state(config):
 - Text + voice combined → both in buffer
 - /do → buffer cleared, last_prompt saved
 - /repeat → last_prompt re-executed
-- /new → buffer cleared, last_prompt preserved
+- /new → buffer cleared, last_prompt cleared, session_active reset
 - Empty buffer + /do → error message, no OpenCode call
 - Two users send messages simultaneously, /do from user A only executes user A's buffer
 
