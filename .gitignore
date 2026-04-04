@@ -29,6 +29,10 @@ venv/
 # Env
 .env
 
+# Coverage
+.coverage
+htmlcov/
+
 # OS
 .DS_Store
 Thumbs.db
