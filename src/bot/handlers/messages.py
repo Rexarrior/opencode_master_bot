@@ -4,9 +4,12 @@ from aiogram import Router
 from aiogram.types import Message
 from aiogram.filters import Command
 
+from src.bot.config import BotConfig
 from src.bot.core.accumulator import MessageAccumulator
 from src.bot.core.state import StateManager, BotStatus
 from src.bot.protocols.parser import parse_protocol_messages, is_protocol_message
+from src.bot.services.streaming import StreamBatcher, TypingKeeper
+from src.bot.services.opencode import OpenCodeRunner
 
 router = Router(name="messages")
 
@@ -29,7 +32,13 @@ async def handle_text_message(message: Message, accumulator: MessageAccumulator,
 
 
 @router.message(Command("do"))
-async def cmd_do(message: Message, accumulator: MessageAccumulator, state_manager: StateManager) -> None:
+async def cmd_do(
+    message: Message,
+    accumulator: MessageAccumulator,
+    state_manager: StateManager,
+    runner: OpenCodeRunner,
+    config: BotConfig,
+) -> None:
     """Execute accumulated prompt."""
     user_id = message.from_user.id if message.from_user else 0
     if accumulator.is_empty(user_id):
@@ -40,11 +49,40 @@ async def cmd_do(message: Message, accumulator: MessageAccumulator, state_manage
     state = state_manager.get_state()
     
     if state.status == BotStatus.CONNECTED:
-        # Direct execution — will be wired to OpenCode in Phase 2
         await state_manager.set_controlled_by_user(user_id)
         await state_manager.transition(BotStatus.IN_PROJECT_USER_CONTROL)
-        await message.answer(f"Running OpenCode...\n\nPrompt: {prompt[:200]}")
-        # In full implementation: runner.run(prompt, on_chunk, continue_session=...)
+        
+        sent = await message.answer("⏳ Running OpenCode...")
+        
+        # Streaming: batch output every 5s, show typing
+        batcher = StreamBatcher(
+            send_fn=lambda text: message.answer(f"⚙️ {text}"),
+            interval=5.0,
+        )
+        keeper = TypingKeeper(message.bot, message.chat.id)
+        
+        async def on_chunk(text: str) -> None:
+            await batcher.add(text)
+        
+        try:
+            await batcher.start()
+            await keeper.start()
+            result = await runner.run(
+                prompt,
+                on_chunk=on_chunk,
+                continue_session=accumulator.should_continue_session(user_id),
+                timeout=config.session_timeout,
+            )
+            accumulator.mark_session_active(user_id)
+            await batcher.flush_and_stop()
+            await message.answer("✅ Done")
+        except Exception as e:
+            await batcher.flush_and_stop()
+            await message.answer(f"❌ Error: {e}")
+        finally:
+            await keeper.stop()
+            await state_manager.transition(BotStatus.CONNECTED)
+            await state_manager.set_controlled_by_user(None)
     elif state.status == BotStatus.CONTROLLING:
         # Forward to worker via control channel
         await message.answer(f"Forwarding to worker...\n\nPrompt: {prompt[:200]}")
