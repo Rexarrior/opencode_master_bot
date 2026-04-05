@@ -15,39 +15,7 @@ from src.bot.config import BotConfig
 logger = structlog.get_logger()
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
-_PORT_RE = re.compile(r'localhost[:/](\d+)')
-
-
-def _resolve_opencode(path: str) -> list[str]:
-    """Resolve opencode binary path for cross-platform compatibility.
-    
-    On Windows, npm installs .ps1/.cmd wrappers that can't be launched
-    directly via create_subprocess_exec. We detect this and wrap the
-    command appropriately.
-    """
-    # If absolute path exists, use it directly
-    if os.path.isabs(path) and os.path.isfile(path):
-        return [path]
-    
-    # Try to find in PATH
-    resolved = shutil.which(path)
-    if resolved is None:
-        # Not found — return as-is and let the OS fail with clear error
-        return [path]
-    
-    # On Windows, check if it's a .ps1 or .cmd wrapper
-    if sys.platform == "win32":
-        ext = os.path.splitext(resolved)[1].lower()
-        if ext == ".ps1":
-            # PowerShell script — run via powershell
-            return ["powershell", "-ExecutionPolicy", "Bypass", "-File", resolved]
-        elif ext == ".cmd" or ext == ".bat":
-            # Batch file — run via cmd
-            return ["cmd", "/c", resolved]
-        # If it's a .exe or no extension, use directly
-        return [resolved]
-    
-    return [resolved]
+_PORT_RE = re.compile(r'(?:localhost|127\.0\.0\.1)[:/](\d+)')
 
 
 def _resolve_opencode(path: str) -> list[str]:
@@ -114,19 +82,19 @@ class OpenCodeServer:
             stdin=asyncio.subprocess.DEVNULL,
             cwd=self.config.project_path or None,
         )
-        self._port = await self._read_port_from_stderr(timeout=30.0)
+        self._port = await self._read_port_from_stdout(timeout=30.0)
         self._base_url = f"http://127.0.0.1:{self._port}"
         self._drain_task = asyncio.create_task(self._drain_stderr())
         logger.info("opencode_server_started", port=self._port, url=self._base_url)
         return self._base_url
 
-    async def _read_port_from_stderr(self, timeout: float) -> int:
-        """Read port from stderr output."""
+    async def _read_port_from_stdout(self, timeout: float) -> int:
+        """Read port from stdout output."""
         try:
             assert self._process is not None
-            assert self._process.stderr is not None
+            assert self._process.stdout is not None
             line = await asyncio.wait_for(
-                self._process.stderr.readline(), timeout=timeout
+                self._process.stdout.readline(), timeout=timeout
             )
             text = line.decode("utf-8", errors="replace")
             match = _PORT_RE.search(text)
@@ -135,7 +103,7 @@ class OpenCodeServer:
             # Try reading more lines
             for _ in range(50):
                 line = await asyncio.wait_for(
-                    self._process.stderr.readline(), timeout=timeout
+                    self._process.stdout.readline(), timeout=timeout
                 )
                 text = line.decode("utf-8", errors="replace")
                 match = _PORT_RE.search(text)
