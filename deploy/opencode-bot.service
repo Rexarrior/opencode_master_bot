@@ -1,0 +1,27 @@
+[Unit]
+Description=OpenCode Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opencode-bot
+Group=opencode-bot
+WorkingDirectory=/opt/opencode-bot
+Environment=PATH=/opt/opencode-bot/.venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/opencode-bot/.venv/bin/python -m src.bot
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=opencode-bot
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/opencode-bot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
