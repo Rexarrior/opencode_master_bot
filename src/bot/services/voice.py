@@ -8,7 +8,7 @@ import structlog
 
 logger = structlog.get_logger()
 
-MINIMAX_API_URL = "https://api.minimax.chat/v1/files"
+MINIMAX_API_URL = "https://api.minimax.chat/v1/audio/transcriptions"
 
 
 class VoiceTranscriber:
@@ -51,7 +51,8 @@ class VoiceTranscriber:
                         text = await resp.text()
                         raise RuntimeError(f"MiniMax API error {resp.status}: {text}")
                     data = await resp.json()
-                    return data.get("data", {}).get("text", "")
+                    # MiniMax returns {"text": "..."} or {"data": {"text": "..."}}
+                    return data.get("text") or data.get("data", {}).get("text", "")
 
 
 async def handle_voice_message(message, bot, transcriber, accumulator) -> None:
@@ -70,6 +71,6 @@ async def handle_voice_message(message, bot, transcriber, accumulator) -> None:
             await message.answer("Voice transcription is not configured.")
         else:
             await message.answer(f"Transcription error: {e}")
-    except Exception:
-        logger.exception("voice_transcription_failed", user_id=message.from_user.id)
-        await message.answer("Could not process voice message.")
+    except Exception as e:
+        logger.exception("voice_transcription_failed", user_id=message.from_user.id, error=str(e))
+        await message.answer(f"Could not process voice message: {e}")
