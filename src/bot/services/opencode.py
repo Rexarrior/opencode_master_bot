@@ -2,7 +2,10 @@
 
 import asyncio
 import json
+import os
 import re
+import shutil
+import sys
 from typing import Callable, Awaitable
 
 import structlog
@@ -13,6 +16,70 @@ logger = structlog.get_logger()
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
 _PORT_RE = re.compile(r'localhost[:/](\d+)')
+
+
+def _resolve_opencode(path: str) -> list[str]:
+    """Resolve opencode binary path for cross-platform compatibility.
+    
+    On Windows, npm installs .ps1/.cmd wrappers that can't be launched
+    directly via create_subprocess_exec. We detect this and wrap the
+    command appropriately.
+    """
+    # If absolute path exists, use it directly
+    if os.path.isabs(path) and os.path.isfile(path):
+        return [path]
+    
+    # Try to find in PATH
+    resolved = shutil.which(path)
+    if resolved is None:
+        # Not found — return as-is and let the OS fail with clear error
+        return [path]
+    
+    # On Windows, check if it's a .ps1 or .cmd wrapper
+    if sys.platform == "win32":
+        ext = os.path.splitext(resolved)[1].lower()
+        if ext == ".ps1":
+            # PowerShell script — run via powershell
+            return ["powershell", "-ExecutionPolicy", "Bypass", "-File", resolved]
+        elif ext == ".cmd" or ext == ".bat":
+            # Batch file — run via cmd
+            return ["cmd", "/c", resolved]
+        # If it's a .exe or no extension, use directly
+        return [resolved]
+    
+    return [resolved]
+
+
+def _resolve_opencode(path: str) -> list[str]:
+    """Resolve opencode binary path for cross-platform compatibility.
+    
+    On Windows, npm installs .ps1/.cmd wrappers that can't be launched
+    directly via create_subprocess_exec. We detect this and wrap the
+    command appropriately.
+    """
+    # If absolute path exists, use it directly
+    if os.path.isabs(path) and os.path.isfile(path):
+        return [path]
+    
+    # Try to find in PATH
+    resolved = shutil.which(path)
+    if resolved is None:
+        # Not found — return as-is and let the OS fail with clear error
+        return [path]
+    
+    # On Windows, check if it's a .ps1 or .cmd wrapper
+    if sys.platform == "win32":
+        ext = os.path.splitext(resolved)[1].lower()
+        if ext == ".ps1":
+            # PowerShell script — run via powershell
+            return ["powershell", "-ExecutionPolicy", "Bypass", "-File", resolved]
+        elif ext == ".cmd" or ext == ".bat":
+            # Batch file — run via cmd
+            return ["cmd", "/c", resolved]
+        # If it's a .exe or no extension, use directly
+        return [resolved]
+    
+    return [resolved]
 
 
 def strip_ansi(text: str) -> str:
@@ -37,10 +104,11 @@ class OpenCodeServer:
 
     async def start(self) -> str:
         """Start opencode serve, return base URL."""
+        cmd = _resolve_opencode(self.config.opencode_path)
+        args = cmd + ["serve", "--port", "0", "--hostname", "127.0.0.1"]
+        logger.info("starting_opencode_server", cmd=args)
         self._process = await asyncio.create_subprocess_exec(
-            self.config.opencode_path, "serve",
-            "--port", "0",
-            "--hostname", "127.0.0.1",
+            *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.DEVNULL,
@@ -129,7 +197,8 @@ class OpenCodeRunner:
         timeout: float = 600.0,
     ) -> str:
         """Run OpenCode with prompt via attach. Streams output via on_chunk."""
-        args = [self.config.opencode_path, "run", "--attach", self.server.base_url]
+        cmd = _resolve_opencode(self.config.opencode_path)
+        args = cmd + ["run", "--attach", self.server.base_url]
         if continue_session:
             args.append("--continue")
         args.extend(["--format", "json", "--", prompt])

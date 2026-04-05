@@ -1,14 +1,18 @@
 """Shared test fixtures."""
 
-import os
 import pytest
+from pydantic_settings import SettingsConfigDict
 from src.bot.config import BotConfig
+
+
+class TestConfig(BotConfig):
+    """BotConfig that doesn't read .env file."""
+    model_config = SettingsConfigDict(env_file=None, extra="ignore")
 
 
 @pytest.fixture(autouse=True)
 def isolate_env(monkeypatch):
-    """Prevent tests from reading the real .env file."""
-    # Clear any env vars that might interfere
+    """Prevent tests from reading env vars that might interfere."""
     for key in [
         "BOT_TOKEN", "BOT_ID", "BOT_TOKEN_HASH", "BOT_NAME",
         "PROJECT_DESCRIPTION", "PROJECT_PATH", "STATE_CHAT_ID",
@@ -20,7 +24,7 @@ def isolate_env(monkeypatch):
 
 def _test_config(**kwargs):
     """Create BotConfig without reading .env file."""
-    return BotConfig.model_validate(kwargs)
+    return TestConfig(**kwargs)
 
 
 @pytest.fixture
