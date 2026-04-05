@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from functools import partial
 
 import structlog
 from aiogram import Bot, Dispatcher
@@ -127,9 +128,12 @@ async def main() -> None:
 
     # Register startup/shutdown handlers
     dp.startup.register(
-        lambda bot: on_startup(bot, config, state_manager, state_chat, server)
+        partial(on_startup, config=config, state_manager=state_manager,
+                state_chat=state_chat, server=server)
     )
-    dp.shutdown.register(lambda bot: on_shutdown(bot, config, server))
+    dp.shutdown.register(
+        partial(on_shutdown, config=config, server=server)
+    )
 
     logger.info("starting_polling", bot_id=config.bot_id)
     try:

@@ -13,7 +13,7 @@ def config():
     return BotConfig(
         bot_token="test:token",
         bot_id="test-bot-1",
-        allowed_users=[123],
+        allowed_users="123",
     )
 
 

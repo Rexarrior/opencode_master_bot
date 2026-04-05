@@ -44,23 +44,24 @@ class AccessMiddleware(BaseMiddleware):
             return  # No user, skip
 
         if chat_type == "private":
-            if user_id not in self.config.allowed_users:
+            # If allowed_users is empty, allow everyone (dev mode)
+            if self.config.allowed_users_list and user_id not in self.config.allowed_users_list:
                 logger.debug("access_denied_private", user_id=user_id, chat_id=chat_id)
                 return  # Skip — no response
             return await handler(event, data)
 
         if chat_type in ("group", "supergroup"):
             # Check if this is the state chat
-            if self.config.state_chat_id and str(chat_id) == str(self.config.state_chat_id):
+            if self.config.state_chat_id_int and str(chat_id) == str(self.config.state_chat_id_int):
                 return await handler(event, data)
             if (
-                not self.config.state_chat_id
-                and self.config.state_chat_name
-                and message.chat.username == self.config.state_chat_name
+                not self.config.state_chat_id_int
+                and self.config.state_chat_name_str
+                and message.chat.username == self.config.state_chat_name_str
             ):
                 return await handler(event, data)
             # Check if it's an allowed group chat
-            if str(chat_id) in self.config.allowed_chats:
+            if str(chat_id) in self.config.allowed_chats_set:
                 return await handler(event, data)
             logger.debug("access_denied_group", user_id=user_id, chat_id=chat_id)
             return  # Skip

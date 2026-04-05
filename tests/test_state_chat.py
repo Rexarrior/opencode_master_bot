@@ -14,7 +14,7 @@ def config():
     return BotConfig(
         bot_token="test:token",
         bot_id="test-bot-1",
-        state_chat_id=-1009998887776,
+        state_chat_id="-1009998887776",
         bot_token_hash="abc123",
     )
 
@@ -52,7 +52,7 @@ async def test_publish_state_format(client, mock_bot, state):
 
 @pytest.mark.asyncio
 async def test_publish_state_no_chat_id(config, mock_bot, state):
-    config.state_chat_id = None
+    config._state_chat_id_int = None
     client = StateChatClient(mock_bot, config)
     await client.publish_state(state)
     mock_bot.send_message.assert_not_awaited()

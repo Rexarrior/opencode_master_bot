@@ -30,7 +30,7 @@ class StateChatClient:
 
     def __init__(self, bot: Bot, config: BotConfig) -> None:
         self.bot = bot
-        self.chat_id: int | None = int(config.state_chat_id) if config.state_chat_id else None
+        self.chat_id: int | None = config.state_chat_id_int
         self.config = config
         self._known_bots: dict[str, dict[str, Any]] = {}
         self._ping_lock = asyncio.Lock()

@@ -9,8 +9,9 @@ def test_valid_config(config):
     assert config.bot_token == "test:token"
     assert config.bot_id == "test-bot-1"
     assert config.bot_name == "Test Bot"
-    assert config.allowed_users == [123, 456]
-    assert config.allowed_chats == {"-1001234567890"}
+    assert config.allowed_users_list == [123, 456]
+    assert config.allowed_chats_set == {"-1001234567890"}
+    assert config.state_chat_id_int == -1009998887776
 
 
 def test_missing_bot_token_raises():
@@ -25,12 +26,18 @@ def test_missing_bot_id_raises():
 
 def test_allowed_users_parsed_from_string():
     cfg = BotConfig(bot_token="t:1", bot_id="b1", allowed_users="123, 456")
-    assert cfg.allowed_users == [123, 456]
+    assert cfg.allowed_users_list == [123, 456]
 
 
 def test_allowed_users_skips_empty():
     cfg = BotConfig(bot_token="t:1", bot_id="b1", allowed_users="123,,456")
-    assert cfg.allowed_users == [123, 456]
+    assert cfg.allowed_users_list == [123, 456]
+
+
+def test_empty_allowed_users():
+    cfg = BotConfig(bot_token="t:1", bot_id="b1")
+    assert cfg.allowed_users_list == []
+    assert cfg.allowed_chats_set == set()
 
 
 def test_bot_name_defaults_to_bot_id():
