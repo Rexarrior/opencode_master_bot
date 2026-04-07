@@ -25,7 +25,8 @@ class BotConfig(BaseSettings):
     state_chat_id: str = ""
     state_chat_name: str = ""
     opencode_path: str = "opencode"
-    minimax_api_key: str = ""
+    voice_enabled: bool = False
+    whisper_model: str = "base"
     session_timeout: int = 3600
     allowed_users: str = ""
     allowed_chats: str = ""
@@ -70,8 +71,6 @@ class BotConfig(BaseSettings):
             self.bot_name = self.bot_id
         if not self.bot_token_hash:
             self.bot_token_hash = hashlib.sha256(self.bot_token.encode()).hexdigest()
-        if not self.minimax_api_key:
-            self.minimax_api_key = None  # type: ignore
 
         return self
 

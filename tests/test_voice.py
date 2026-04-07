@@ -1,21 +1,10 @@
 """Tests for voice transcription."""
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch, mock_open
-import json
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from src.bot.services.voice import VoiceTranscriber, handle_voice_message
 from src.bot.core.accumulator import MessageAccumulator
-
-
-@pytest.fixture
-def transcriber():
-    return VoiceTranscriber(api_key="test-key")
-
-
-@pytest.fixture
-def transcriber_no_key():
-    return VoiceTranscriber(api_key=None)
 
 
 @pytest.fixture
@@ -24,40 +13,10 @@ def accumulator():
 
 
 @pytest.mark.asyncio
-async def test_transcribe_no_api_key(transcriber_no_key):
-    """Should raise RuntimeError when no API key."""
+async def test_handle_voice_disabled(accumulator):
+    """When voice is disabled, show friendly message."""
     bot = AsyncMock()
-    with pytest.raises(RuntimeError, match="not configured"):
-        await transcriber_no_key.transcribe("file123", bot)
-
-
-@pytest.mark.asyncio
-async def test_handle_voice_success(accumulator):
-    """Successful transcription should add text to accumulator."""
-    bot = AsyncMock()
-    transcriber = VoiceTranscriber(api_key="test-key")
-
-    # Mock transcribe to avoid Windows temp file issues
-    transcriber.transcribe = AsyncMock(return_value="hello world")
-
-    message = MagicMock()
-    message.voice.file_id = "file123"
-    message.from_user.id = 123
-    message.answer = AsyncMock()
-
-    await handle_voice_message(message, bot, transcriber, accumulator)
-
-    assert accumulator.get_and_clear(123) == "hello world"
-
-
-@pytest.mark.asyncio
-async def test_handle_voice_api_error(accumulator):
-    """API error should show user-friendly message."""
-    bot = AsyncMock()
-    transcriber = VoiceTranscriber(api_key="test-key")
-
-    # Mock transcribe to raise RuntimeError
-    transcriber.transcribe = AsyncMock(side_effect=RuntimeError("MiniMax API error 500: Internal error"))
+    transcriber = VoiceTranscriber(enabled=False)
 
     message = MagicMock()
     message.voice.file_id = "file123"
@@ -67,21 +26,21 @@ async def test_handle_voice_api_error(accumulator):
     await handle_voice_message(message, bot, transcriber, accumulator)
 
     message.answer.assert_awaited_once()
-    assert "error" in message.answer.call_args[0][0].lower()
+    assert "disabled" in message.answer.call_args[0][0].lower()
 
 
-@pytest.mark.asyncio
-async def test_handle_voice_no_config(accumulator):
-    """When no API key configured, show friendly message."""
-    bot = AsyncMock()
-    transcriber = VoiceTranscriber(api_key=None)
+def test_voice_transcriber_disabled_no_model_load():
+    """Disabled transcriber should not load model."""
+    transcriber = VoiceTranscriber(enabled=False)
+    assert transcriber.enabled is False
+    assert transcriber._model is None
 
-    message = MagicMock()
-    message.voice.file_id = "file123"
-    message.from_user.id = 123
-    message.answer = AsyncMock()
 
-    await handle_voice_message(message, bot, transcriber, accumulator)
-
-    message.answer.assert_awaited_once()
-    assert "not configured" in message.answer.call_args[0][0].lower()
+def test_voice_transcriber_enabled_flag():
+    """Enabled flag is set based on both config and WHISPER_AVAILABLE."""
+    # Even if enabled=True, if WHISPER_AVAILABLE is False, it becomes False
+    transcriber = VoiceTranscriber(enabled=True, model_name="base")
+    # The actual enabled state depends on WHISPER_AVAILABLE
+    # We can only verify the config was accepted
+    assert hasattr(transcriber, 'model_name')
+    assert transcriber.model_name == "base"

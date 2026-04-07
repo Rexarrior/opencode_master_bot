@@ -111,10 +111,9 @@ async def cmd_repeat(message: Message, accumulator: MessageAccumulator) -> None:
 
 
 @router.message(lambda m: m.voice is not None)
-async def handle_voice(message, bot, state_manager, accumulator) -> None:
+async def handle_voice(message, bot, config: BotConfig, accumulator: MessageAccumulator) -> None:
     """Handle voice messages — transcribe and accumulate."""
-    from src.bot.services.voice import VoiceTranscriber, handle_voice_message
+    from src.bot.services.voice import handle_voice_message, VoiceTranscriber
 
-    config = state_manager._config
-    transcriber = VoiceTranscriber(config.minimax_api_key)
+    transcriber = VoiceTranscriber(enabled=config.voice_enabled, model_name=config.whisper_model)
     await handle_voice_message(message, bot, transcriber, accumulator)
